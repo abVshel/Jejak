@@ -29,13 +29,12 @@ const INVITE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 const PARTY_CAPACITY_TIERS: readonly {
   value: PartyCapacityTier;
-  name: string;
-  desc: string;
+  label: string;
 }[] = [
-  { value: 2, name: 'Duo', desc: 'Pasangan / Bestie' },
-  { value: 5, name: 'Geng', desc: 'Lingkar Kecil' },
-  { value: 10, name: 'Squad', desc: 'Tongkrongan' },
-  { value: 20, name: 'Rombongan', desc: 'Trip / Kelas' },
+  { value: 2, label: 'DUO' },
+  { value: 5, label: 'GENG' },
+  { value: 10, label: 'SQUAD' },
+  { value: 20, label: 'ROMBONGAN' },
 ];
 
 function generateInviteCode(length = 6): string {
@@ -375,7 +374,7 @@ export default function PartyScreen() {
                         onPress={() => handleSelectTier(tier.value)}
                         disabled={isBusy}
                         accessibilityRole="button"
-                        accessibilityLabel={`Pilih kapasitas ${tier.value} orang (${tier.name})`}
+                        accessibilityLabel={`Pilih kapasitas ${tier.value} orang (${tier.label})`}
                         style={({ pressed }) => [
                           styles.tierCard,
                           isSelected && styles.tierCardActive,
@@ -396,10 +395,7 @@ export default function PartyScreen() {
                           adjustsFontSizeToFit
                           minimumFontScale={0.72}
                         >
-                          {tier.name}
-                        </Text>
-                        <Text style={styles.tierDesc} numberOfLines={2}>
-                          {tier.desc}
+                          {tier.label}
                         </Text>
                       </Pressable>
                     );
@@ -634,15 +630,16 @@ const styles = StyleSheet.create({
   },
   tierCard: {
     flex: 1,
+    minHeight: 62,
     backgroundColor: COLORS.background,
     borderWidth: 2,
     borderColor: COLORS.ink,
     borderRadius: 10,
-    paddingVertical: 8,
+    paddingVertical: 10,
     paddingHorizontal: 4,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 2,
+    gap: 3,
   },
   tierCardActive: {
     backgroundColor: '#E9B84A',
@@ -652,7 +649,7 @@ const styles = StyleSheet.create({
   },
   tierCount: {
     fontFamily: FONTS.pixelBold,
-    fontSize: 17,
+    fontSize: 18,
     color: COLORS.primary,
     includeFontPadding: false,
   },
@@ -664,12 +661,5 @@ const styles = StyleSheet.create({
     fontSize: 9,
     color: COLORS.ink,
     includeFontPadding: false,
-  },
-  tierDesc: {
-    fontFamily: FONTS.mono,
-    fontSize: 8.5,
-    lineHeight: 11,
-    color: COLORS.inkMuted,
-    textAlign: 'center',
   },
 });

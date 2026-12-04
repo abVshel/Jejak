@@ -6,7 +6,6 @@ import {
   ActivityIndicator,
   Animated,
   FlatList,
-  KeyboardAvoidingView,
   Modal,
   Platform,
   Pressable,
@@ -15,7 +14,6 @@ import {
   Share,
   StyleSheet,
   Text,
-  TextInput,
   useAnimatedValue,
   View,
 } from 'react-native';
@@ -24,9 +22,9 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { RetroAvatar } from '@/components/RetroAvatar';
 import { RetroButton } from '@/components/RetroButton';
 import { RetroCard } from '@/components/RetroCard';
+import { SpotEditModal } from '@/components/SpotEditModal';
 import {
   SpotPostCard,
-  type SpotComment,
   type SpotItem,
 } from '@/components/SpotPostCard';
 import { StorageCleanupModal } from '@/components/StorageCleanupModal';
@@ -41,7 +39,6 @@ import {
   VIBE_STATUS_OPTIONS,
   type VibeStatusInput,
 } from '@/context/AuthContext';
-import { sendCalmPartyNotification } from '@/lib/notifications';
 import { extractSpotStoragePath } from '@/lib/spotStorage';
 import { supabase } from '@/lib/supabase';
 import { formatRelativeTime, useMinuteTick } from '@/lib/time';
@@ -160,9 +157,6 @@ export default function QuestLogScreen() {
   const [showMembers, setShowMembers] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const [deletingSpotId, setDeletingSpotId] = useState<string | null>(null);
-  const [deletingCommentId, setDeletingCommentId] = useState<string | null>(
-    null
-  );
   const [kickingUserId, setKickingUserId] = useState<string | null>(null);
   const [partyActionLoading, setPartyActionLoading] = useState(false);
   const [cleanupModalVisible, setCleanupModalVisible] = useState(false);
@@ -176,15 +170,12 @@ export default function QuestLogScreen() {
   const [bellModalVisible, setBellModalVisible] = useState(false);
 
   const [editingSpot, setEditingSpot] = useState<SpotItem | null>(null);
-  const [editPlaceName, setEditPlaceName] = useState('');
-  const [editCaption, setEditCaption] = useState('');
-  const [editError, setEditError] = useState<string | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
 
   const inFlightReactionsRef = useRef<Set<string>>(new Set());
+  const loadedPartyIdRef = useRef<string | null>(null);
   const spotsRef = useRef<SpotItem[]>(spots);
   const partyMembersRef = useRef<PartyMember[]>(partyMembers);
-  const editModalScale = useAnimatedValue(0.88);
   const vibeModalScale = useAnimatedValue(0.9);
   const switcherModalScale = useAnimatedValue(0.9);
   const bellModalScale = useAnimatedValue(0.9);
@@ -336,17 +327,6 @@ export default function QuestLogScreen() {
   }, [partyId, user?.id]);
 
   useEffect(() => {
-    if (!editingSpot) return;
-    editModalScale.setValue(0.88);
-    Animated.spring(editModalScale, {
-      toValue: 1,
-      useNativeDriver: Platform.OS !== 'web',
-      speed: 24,
-      bounciness: 11,
-    }).start();
-  }, [editingSpot, editModalScale]);
-
-  useEffect(() => {
     if (!vibeModalVisible) return;
     vibeModalScale.setValue(0.9);
     Animated.spring(vibeModalScale, {
@@ -372,12 +352,17 @@ export default function QuestLogScreen() {
     useCallback(() => {
       if (!partyId) return;
       let cancelled = false;
-      setSelectedMemberId(null);
-      setLoadingSpots(true);
+      const isPartyChange = loadedPartyIdRef.current !== partyId;
+
+      if (isPartyChange) {
+        setSelectedMemberId(null);
+        setLoadingSpots(true);
+      }
 
       void Promise.all([fetchSpotsForParty(partyId), refreshParty()]).then(
         ([result, stillInParty]) => {
           if (cancelled || !stillInParty) return;
+          loadedPartyIdRef.current = partyId;
           if (result.hasError) {
             setFeedError('Gagal memuat linimasa. Tarik ke bawah untuk coba lagi.');
           } else {
@@ -558,198 +543,6 @@ export default function QuestLogScreen() {
       }
     },
     [spots, user]
-  );
-
-  const handleAddComment = useCallback(
-    async (spotId: string, rawContent: string): Promise<boolean> => {
-      if (!user) return false;
-      const trimmedContent = rawContent.trim().slice(0, 140);
-      if (!trimmedContent) return false;
-
-      const targetSpot = spots.find((item) => item.id === spotId);
-      const targetSpotOwnerId = targetSpot?.user_id ?? null;
-      const targetSpotPlaceName = targetSpot?.place_name ?? 'jejak ini';
-
-      const tempId = `temp-comment-${Date.now()}-${Math.random()}`;
-      const optimisticComment: SpotComment = {
-        id: tempId,
-        spot_id: spotId,
-        user_id: user.id,
-        content: trimmedContent,
-        created_at: new Date().toISOString(),
-        profiles: {
-          username: profile?.username ?? null,
-          avatar_color: profile?.avatar_color ?? null,
-          avatar_url: profile?.avatar_url ?? null,
-        },
-      };
-
-      setSpots((prev) =>
-        prev.map((item) =>
-          item.id === spotId
-            ? {
-                ...item,
-                spot_comments: [
-                  ...(item.spot_comments ?? []),
-                  optimisticComment,
-                ],
-              }
-            : item
-        )
-      );
-
-      try {
-        const { data, error } = await supabase
-          .from('spot_comments')
-          .insert({
-            spot_id: spotId,
-            user_id: user.id,
-            content: trimmedContent,
-          })
-          .select(
-            'id, spot_id, user_id, content, created_at, profiles(username, avatar_color, avatar_url)'
-          )
-          .single();
-
-        if (error || !data) {
-          throw error ?? new Error('Comment insert failed');
-        }
-
-        const insertedComment = data as SpotComment;
-        setSpots((prev) =>
-          prev.map((item) =>
-            item.id === spotId
-              ? {
-                  ...item,
-                  spot_comments: (item.spot_comments ?? []).map((c) =>
-                    c.id === tempId ? insertedComment : c
-                  ),
-                }
-              : item
-          )
-        );
-
-        if (
-          party?.id &&
-          targetSpotOwnerId &&
-          targetSpotOwnerId !== user.id
-        ) {
-          const commenterName = profile?.username?.trim() || 'Teman party';
-          void sendCalmPartyNotification({
-            partyId: party.id,
-            title: party.name || 'Jejak',
-            body: `${commenterName} membalas catatan di ${targetSpotPlaceName}`,
-            targetUserId: targetSpotOwnerId,
-          });
-        }
-
-        return true;
-      } catch {
-        setSpots((prev) =>
-          prev.map((item) =>
-            item.id === spotId
-              ? {
-                  ...item,
-                  spot_comments: (item.spot_comments ?? []).filter(
-                    (c) => c.id !== tempId
-                  ),
-                }
-              : item
-          )
-        );
-        void Haptics.notificationAsync(
-          Haptics.NotificationFeedbackType.Error
-        ).catch(() => {});
-        showAlert({
-          title: 'Gagal Mengirim Catatan',
-          message: 'Catatan singkat belum terkirim. Coba lagi sebentar ya.',
-        });
-        return false;
-      }
-    },
-    [user, profile, party, spots, showAlert]
-  );
-
-  const executeDeleteComment = useCallback(
-    async (spotId: string, comment: SpotComment) => {
-      if (!user || deletingCommentId) return;
-      if (comment.user_id !== user.id && !isLeader) return;
-
-      setDeletingCommentId(comment.id);
-      try {
-        const { error } = await supabase
-          .from('spot_comments')
-          .delete()
-          .eq('id', comment.id);
-
-        if (error) {
-          void Haptics.notificationAsync(
-            Haptics.NotificationFeedbackType.Error
-          ).catch(() => {});
-          showAlert({
-            title: 'Gagal Menghapus Catatan',
-            message: 'Coba lagi beberapa saat ya.',
-          });
-          return;
-        }
-
-        setSpots((prev) =>
-          prev.map((item) =>
-            item.id === spotId
-              ? {
-                  ...item,
-                  spot_comments: (item.spot_comments ?? []).filter(
-                    (c) => c.id !== comment.id
-                  ),
-                }
-              : item
-          )
-        );
-        void Haptics.notificationAsync(
-          Haptics.NotificationFeedbackType.Success
-        ).catch(() => {});
-      } catch {
-        void Haptics.notificationAsync(
-          Haptics.NotificationFeedbackType.Error
-        ).catch(() => {});
-        showAlert({
-          title: 'Koneksi Terganggu',
-          message: 'Tidak bisa menghapus catatan saat ini.',
-        });
-      } finally {
-        setDeletingCommentId(null);
-      }
-    },
-    [user, isLeader, deletingCommentId, showAlert]
-  );
-
-  const handleRequestDeleteComment = useCallback(
-    (spotId: string, comment: SpotComment) => {
-      if (!user || (comment.user_id !== user.id && !isLeader)) return;
-      const commentAuthor = Array.isArray(comment.profiles)
-        ? (comment.profiles[0] ?? null)
-        : comment.profiles;
-      const authorLabel = commentAuthor?.username?.trim() || 'Penjelajah';
-
-      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(
-        () => {}
-      );
-      showAlert({
-        title: 'Hapus Catatan?',
-        message: `Catatan singkat dari ${authorLabel} akan dihapus permanen.`,
-        buttons: [
-          { text: 'Batal', style: 'cancel' },
-          {
-            text: 'Hapus',
-            style: 'destructive',
-            onPress: () => {
-              void executeDeleteComment(spotId, comment);
-            },
-          },
-        ],
-      });
-    },
-    [user, isLeader, executeDeleteComment, showAlert]
   );
 
   const executeDeleteSpot = useCallback(
@@ -1077,78 +870,63 @@ export default function QuestLogScreen() {
   const handleOpenEditModal = useCallback((spot: SpotItem) => {
     void Haptics.selectionAsync().catch(() => {});
     setEditingSpot(spot);
-    setEditPlaceName(spot.place_name);
-    setEditCaption(spot.caption ?? '');
-    setEditError(null);
   }, []);
 
   const handleCloseEditModal = useCallback(() => {
     if (savingEdit) return;
-    void Haptics.selectionAsync().catch(() => {});
     setEditingSpot(null);
-    setEditError(null);
   }, [savingEdit]);
 
-  const handleSaveSpotEdit = useCallback(async () => {
-    if (!editingSpot || !user || savingEdit) return;
+  const handleOpenSpotThread = useCallback(
+    (spot: SpotItem) => {
+      router.push(`/spot/${spot.id}`);
+    },
+    [router]
+  );
 
-    const trimmedPlace = editPlaceName.trim();
-    const trimmedCaption = editCaption.trim();
-    setEditError(null);
+  const handleSaveSpotEdit = useCallback(
+    async (nextPlaceName: string, nextCaption: string | null) => {
+      if (!editingSpot || !user || savingEdit) return;
 
-    if (!trimmedPlace) {
-      setEditError('Nama tempat tidak boleh kosong ya.');
-      void Haptics.notificationAsync(
-        Haptics.NotificationFeedbackType.Error
-      ).catch(() => {});
-      return;
-    }
+      setSavingEdit(true);
+      try {
+        const { error } = await supabase
+          .from('spots')
+          .update({
+            place_name: nextPlaceName,
+            caption: nextCaption,
+          })
+          .eq('id', editingSpot.id)
+          .eq('user_id', user.id);
 
-    setSavingEdit(true);
-    try {
-      const nextCaption = trimmedCaption.length > 0 ? trimmedCaption : null;
-      const { error } = await supabase
-        .from('spots')
-        .update({
-          place_name: trimmedPlace,
-          caption: nextCaption,
-        })
-        .eq('id', editingSpot.id)
-        .eq('user_id', user.id);
+        if (error) {
+          void Haptics.notificationAsync(
+            Haptics.NotificationFeedbackType.Error
+          ).catch(() => {});
+          throw error;
+        }
 
-      if (error) {
-        setEditError('Gagal memperbarui catatan. Coba sebentar lagi ya.');
+        setSpots((prev) =>
+          prev.map((item) =>
+            item.id === editingSpot.id
+              ? {
+                  ...item,
+                  place_name: nextPlaceName,
+                  caption: nextCaption,
+                }
+              : item
+          )
+        );
+        setEditingSpot(null);
         void Haptics.notificationAsync(
-          Haptics.NotificationFeedbackType.Error
+          Haptics.NotificationFeedbackType.Success
         ).catch(() => {});
-        return;
+      } finally {
+        setSavingEdit(false);
       }
-
-      setSpots((prev) =>
-        prev.map((item) =>
-          item.id === editingSpot.id
-            ? {
-                ...item,
-                place_name: trimmedPlace,
-                caption: nextCaption,
-              }
-            : item
-        )
-      );
-      setEditingSpot(null);
-      setEditError(null);
-      void Haptics.notificationAsync(
-        Haptics.NotificationFeedbackType.Success
-      ).catch(() => {});
-    } catch {
-      setEditError('Koneksi terganggu. Coba lagi beberapa saat ya.');
-      void Haptics.notificationAsync(
-        Haptics.NotificationFeedbackType.Error
-      ).catch(() => {});
-    } finally {
-      setSavingEdit(false);
-    }
-  }, [editingSpot, user, savingEdit, editPlaceName, editCaption]);
+    },
+    [editingSpot, user, savingEdit]
+  );
 
   const filteredSpots = useMemo(() => {
     if (!selectedMemberId) return spots;
@@ -1673,134 +1451,45 @@ export default function QuestLogScreen() {
 
   return (
     <SafeAreaView edges={['top', 'left', 'right']} style={styles.safeArea}>
-      <KeyboardAvoidingView
-        style={styles.keyboardView}
-        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-      >
-        <FlatList
-          data={filteredSpots}
-          extraData={nowMs}
-          keyExtractor={(item) => item.id}
-          renderItem={({ item }) => (
-            <SpotPostCard
-              spot={item}
-              currentUserId={user?.id ?? ''}
-              isPartyLeader={isLeader}
-              nowMs={nowMs}
-              onToggleReaction={(spotId, emoji) =>
-                void handleToggleReaction(spotId, emoji)
-              }
-              onAddComment={handleAddComment}
-              onDeleteComment={handleRequestDeleteComment}
-              onEdit={handleOpenEditModal}
-              onDelete={handleRequestDeleteSpot}
-              deleting={deletingSpotId === item.id}
-              deletingCommentId={deletingCommentId}
-            />
-          )}
-          ListHeaderComponent={listHeader}
-          ListEmptyComponent={listEmpty}
-          contentContainerStyle={styles.listContent}
-          ItemSeparatorComponent={SpotSeparator}
-          showsVerticalScrollIndicator={false}
-          keyboardShouldPersistTaps="handled"
-          keyboardDismissMode="interactive"
-          refreshControl={
-            <RefreshControl
-              refreshing={refreshing}
-              onRefresh={() => void handleRefresh()}
-              tintColor={COLORS.primary}
-              colors={[COLORS.primary]}
-            />
-          }
-        />
-      </KeyboardAvoidingView>
+      <FlatList
+        data={filteredSpots}
+        extraData={nowMs}
+        keyExtractor={(item) => item.id}
+        renderItem={({ item }) => (
+          <SpotPostCard
+            spot={item}
+            currentUserId={user?.id ?? ''}
+            nowMs={nowMs}
+            onToggleReaction={(spotId, emoji) =>
+              void handleToggleReaction(spotId, emoji)
+            }
+            onOpenThread={handleOpenSpotThread}
+            onEdit={handleOpenEditModal}
+            onDelete={handleRequestDeleteSpot}
+            deleting={deletingSpotId === item.id}
+          />
+        )}
+        ListHeaderComponent={listHeader}
+        ListEmptyComponent={listEmpty}
+        contentContainerStyle={styles.listContent}
+        ItemSeparatorComponent={SpotSeparator}
+        showsVerticalScrollIndicator={false}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => void handleRefresh()}
+            tintColor={COLORS.primary}
+            colors={[COLORS.primary]}
+          />
+        }
+      />
 
-      <Modal
-        visible={Boolean(editingSpot)}
-        transparent
-        animationType="fade"
-        statusBarTranslucent
-        onRequestClose={handleCloseEditModal}
-      >
-        <KeyboardAvoidingView
-          style={styles.editModalBackdrop}
-          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-        >
-          <Animated.View
-            style={[
-              styles.editModalWrapper,
-              { transform: [{ scale: editModalScale }] },
-            ]}
-          >
-            <View pointerEvents="none" style={styles.editModalShadow} />
-            <View style={styles.editModalCard}>
-              <Text style={styles.editModalTitle}>EDIT JEJAK</Text>
-
-              <View style={styles.editModalFieldGroup}>
-                <Text style={styles.editModalLabel}>NAMA TEMPAT *</Text>
-                <TextInput
-                  value={editPlaceName}
-                  onChangeText={(text) => {
-                    setEditError(null);
-                    setEditPlaceName(text);
-                  }}
-                  placeholder="Misal: Kopi Klotok"
-                  placeholderTextColor={COLORS.inkMuted}
-                  maxLength={60}
-                  editable={!savingEdit}
-                  style={styles.editModalInput}
-                />
-              </View>
-
-              <View style={styles.editModalFieldGroup}>
-                <Text style={styles.editModalLabel}>
-                  CATATAN SINGKAT (OPSIONAL)
-                </Text>
-                <TextInput
-                  value={editCaption}
-                  onChangeText={(text) => {
-                    setEditError(null);
-                    setEditCaption(text);
-                  }}
-                  placeholder="Tulis ceritamu di tempat ini..."
-                  placeholderTextColor={COLORS.inkMuted}
-                  multiline
-                  numberOfLines={3}
-                  maxLength={160}
-                  editable={!savingEdit}
-                  style={[styles.editModalInput, styles.editModalCaptionInput]}
-                />
-              </View>
-
-              {editError ? (
-                <View style={styles.editModalErrorBox}>
-                  <Text style={styles.editModalErrorText}>{editError}</Text>
-                </View>
-              ) : null}
-
-              <View style={styles.editModalActions}>
-                <RetroButton
-                  title="BATAL"
-                  onPress={handleCloseEditModal}
-                  disabled={savingEdit}
-                  size="sm"
-                  variant="muted"
-                  style={styles.editModalButton}
-                />
-                <RetroButton
-                  title="SIMPAN"
-                  onPress={() => void handleSaveSpotEdit()}
-                  loading={savingEdit}
-                  size="sm"
-                  variant="secondary"
-                  style={styles.editModalButton}
-                />
-              </View>
-            </View>
-          </Animated.View>
-        </KeyboardAvoidingView>
-      </Modal>
+      <SpotEditModal
+        spot={editingSpot}
+        saving={savingEdit}
+        onClose={handleCloseEditModal}
+        onSubmit={handleSaveSpotEdit}
+      />
       <StorageCleanupModal
         visible={cleanupModalVisible}
         partyId={partyId}

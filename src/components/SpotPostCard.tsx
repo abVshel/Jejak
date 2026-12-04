@@ -3,6 +3,7 @@ import { Asset, requestPermissionsAsync } from 'expo-media-library';
 import { SymbolView } from 'expo-symbols';
 import {
   type ComponentRef,
+  type RefObject,
   useEffect,
   useMemo,
   useRef,
@@ -32,7 +33,7 @@ import { RetroAvatar } from '@/components/RetroAvatar';
 import { RetroCard } from '@/components/RetroCard';
 import { getSpotCategoryMeta } from '@/constants/spotCategories';
 import { COLORS, FONTS } from '@/constants/theme';
-import { useAlert } from '@/context/AlertContext';
+import { type AlertContextValue, useAlert } from '@/context/AlertContext';
 import { formatRelativeTime } from '@/lib/time';
 
 export const REACTION_EMOJIS = ['🪙', '🔥', '🤤'] as const;
@@ -57,8 +58,7 @@ export const PICKER_REACTION_EMOJIS = [
   '💯',
 ] as const;
 
-const MAX_COMMENT_LENGTH = 140;
-const MAX_VISIBLE_COMMENTS = 3;
+const MAX_FEED_REACTIONS = 3;
 
 export interface SpotReaction {
   id: string;
@@ -98,18 +98,21 @@ export interface SpotItem {
   spot_comments?: SpotComment[] | null;
 }
 
+export interface GroupedReaction {
+  emoji: string;
+  count: number;
+  hasReacted: boolean;
+}
+
 export interface SpotPostCardProps {
   spot: SpotItem;
   currentUserId: string;
-  isPartyLeader?: boolean;
   nowMs?: number;
   onToggleReaction: (spotId: string, emoji: string) => void;
-  onAddComment: (spotId: string, content: string) => Promise<boolean>;
-  onDeleteComment: (spotId: string, comment: SpotComment) => void;
+  onOpenThread: (spot: SpotItem) => void;
   onEdit: (spot: SpotItem) => void;
   onDelete: (spot: SpotItem) => void;
   deleting?: boolean;
-  deletingCommentId?: string | null;
 }
 
 const REACTION_ACTIVE_BG: Record<string, string> = {
@@ -138,7 +141,134 @@ function extractFirstEmoji(input: string): string | null {
   }
 }
 
-function formatPolaroidDate(isoDate: string): string {
+export function resolveSpotProfile(
+  profiles: SpotProfile | SpotProfile[] | null
+): SpotProfile | null {
+  if (!profiles) return null;
+  return Array.isArray(profiles) ? (profiles[0] ?? null) : profiles;
+}
+
+/**
+ * Groups reactions by emoji and sorts descending by count.
+ */
+export function groupAndSortReactions(
+  reactions: SpotReaction[],
+  currentUserId: string
+): GroupedReaction[] {
+  const grouped = new Map<string, { count: number; hasReacted: boolean }>();
+  for (const reaction of reactions) {
+    const prev = grouped.get(reaction.emoji);
+    if (prev) {
+      prev.count += 1;
+      if (reaction.user_id === currentUserId) {
+        prev.hasReacted = true;
+      }
+    } else {
+      grouped.set(reaction.emoji, {
+        count: 1,
+        hasReacted: reaction.user_id === currentUserId,
+      });
+    }
+  }
+
+  return Array.from(grouped.entries())
+    .map(([emoji, meta]) => ({
+      emoji,
+      count: meta.count,
+      hasReacted: meta.hasReacted,
+    }))
+    .sort((a, b) => b.count - a.count);
+}
+
+/**
+ * Captures the Polaroid ViewShot frame and saves it into the device gallery.
+ */
+export async function saveViewShotToGallery(
+  shotRef: RefObject<ViewShotRef | null>,
+  placeName: string,
+  showAlert: AlertContextValue['showAlert']
+): Promise<void> {
+  if (Platform.OS === 'web') {
+    showAlert({
+      title: 'Khusus Aplikasi HP',
+      message:
+        'Simpan kartu Polaroid ke galeri tersedia di aplikasi Android dan iOS.',
+    });
+    return;
+  }
+
+  let capturedUri: string | null = null;
+  try {
+    const { status, canAskAgain } = await requestPermissionsAsync(true, [
+      'photo',
+    ]);
+
+    if (status !== 'granted') {
+      void Haptics.notificationAsync(
+        Haptics.NotificationFeedbackType.Warning
+      ).catch(() => {});
+
+      if (!canAskAgain) {
+        showAlert({
+          title: 'Izin Galeri Dimatikan',
+          message:
+            'Nyalakan izin foto/galeri di pengaturan HP supaya kartu Polaroid bisa disimpan.',
+          buttons: [
+            { text: 'Nanti', style: 'cancel' },
+            {
+              text: 'Buka Pengaturan',
+              onPress: () => {
+                void Linking.openSettings();
+              },
+            },
+          ],
+        });
+      } else {
+        showAlert({
+          title: 'Izin Galeri Dibutuhkan',
+          message:
+            'Izinkan akses galeri agar kartu Polaroid ini bisa disimpan ke HP-mu.',
+        });
+      }
+      return;
+    }
+
+    const shotNode = shotRef.current;
+    if (!shotNode) {
+      throw new Error('Polaroid frame belum siap.');
+    }
+
+    capturedUri = await shotNode.capture();
+    await Asset.create(capturedUri);
+
+    void Haptics.notificationAsync(
+      Haptics.NotificationFeedbackType.Success
+    ).catch(() => {});
+    showAlert({
+      title: 'Tersimpan di Galeri!',
+      message: `Kartu Polaroid "${placeName}" berhasil disimpan ke galeri HP-mu.`,
+    });
+  } catch {
+    void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(
+      () => {}
+    );
+    showAlert({
+      title: 'Gagal Menyimpan',
+      message:
+        'Kartu Polaroid belum berhasil disimpan ke galeri. Coba lagi ya.',
+    });
+  } finally {
+    if (capturedUri) {
+      try {
+        releaseCapture(capturedUri);
+      } catch {
+        // Abaikan kegagalan pembersihan berkas sementara.
+      }
+    }
+  }
+}
+
+export function formatPolaroidDate(isoDate: string): string {
   const timestamp = new Date(isoDate).getTime();
   if (Number.isNaN(timestamp)) {
     return 'Hari ini';
@@ -151,21 +281,19 @@ function formatPolaroidDate(isoDate: string): string {
   });
 }
 
-function resolveProfile(
-  profiles: SpotProfile | SpotProfile[] | null
-): SpotProfile | null {
-  if (!profiles) return null;
-  return Array.isArray(profiles) ? (profiles[0] ?? null) : profiles;
-}
-
-interface ReactionPillProps {
+export interface ReactionPillProps {
   emoji: string;
   count: number;
   active: boolean;
   onPress: () => void;
 }
 
-function ReactionPill({ emoji, count, active, onPress }: ReactionPillProps) {
+export function ReactionPill({
+  emoji,
+  count,
+  active,
+  onPress,
+}: ReactionPillProps) {
   const scaleAnim = useAnimatedValue(1);
 
   const handlePress = () => {
@@ -209,97 +337,35 @@ function ReactionPill({ emoji, count, active, onPress }: ReactionPillProps) {
   );
 }
 
+export interface EmojiPickerModalProps {
+  visible: boolean;
+  reactions: SpotReaction[];
+  currentUserId: string;
+  onClose: () => void;
+  onSelectEmoji: (emoji: string, fromKeyboardInput?: boolean) => void;
+}
+
 /**
- * Polaroid-style Quest Log card displaying a party spot photo, author header,
- * downloadable Polaroid frame, owner edit/delete controls, custom emoji reactions,
- * and cozy sticky-note comments.
+ * Retro emoji reaction picker modal featuring 16 hangout presets and an
+ * auto-focused custom keyboard emoji input.
  */
-export function SpotPostCard({
-  spot,
+export function EmojiPickerModal({
+  visible,
+  reactions,
   currentUserId,
-  isPartyLeader = false,
-  nowMs,
-  onToggleReaction,
-  onAddComment,
-  onDeleteComment,
-  onEdit,
-  onDelete,
-  deleting = false,
-  deletingCommentId = null,
-}: SpotPostCardProps) {
-  const { showAlert } = useAlert();
-  const polaroidShotRef = useRef<ViewShotRef | null>(null);
+  onClose,
+  onSelectEmoji,
+}: EmojiPickerModalProps) {
   const customEmojiInputRef = useRef<ComponentRef<typeof TextInput> | null>(
     null
   );
   const customEmojiSubmittedRef = useRef(false);
-  const commentInputRef = useRef<ComponentRef<typeof TextInput> | null>(null);
-
-  const [savingPolaroid, setSavingPolaroid] = useState(false);
-  const [emojiPickerVisible, setEmojiPickerVisible] = useState(false);
   const [customEmojiText, setCustomEmojiText] = useState('');
   const [customEmojiError, setCustomEmojiError] = useState<string | null>(null);
-
-  const [showAllComments, setShowAllComments] = useState(false);
-  const [showCommentComposer, setShowCommentComposer] = useState(false);
-  const [commentDraft, setCommentDraft] = useState('');
-  const [submittingComment, setSubmittingComment] = useState(false);
-
   const pickerScale = useAnimatedValue(0.9);
 
-  const author = resolveProfile(spot.profiles);
-  const authorName = author?.username?.trim() || 'Penjelajah';
-  const avatarColor = author?.avatar_color || COLORS.primary;
-  const isOwner = spot.user_id === currentUserId;
-  const reactions = spot.spot_reactions ?? [];
-  const relativeTime = formatRelativeTime(spot.created_at, nowMs);
-  const polaroidDate = formatPolaroidDate(spot.created_at);
-  const trimmedCaption = spot.caption?.trim() ?? '';
-  const categoryMeta = getSpotCategoryMeta(spot.category);
-
-  const reactionGroups = useMemo(() => {
-    const grouped = new Map<string, { count: number; hasReacted: boolean }>();
-    for (const reaction of spot.spot_reactions ?? []) {
-      const prev = grouped.get(reaction.emoji);
-      if (prev) {
-        prev.count += 1;
-        if (reaction.user_id === currentUserId) {
-          prev.hasReacted = true;
-        }
-      } else {
-        grouped.set(reaction.emoji, {
-          count: 1,
-          hasReacted: reaction.user_id === currentUserId,
-        });
-      }
-    }
-    return Array.from(grouped.entries()).map(([emoji, meta]) => ({
-      emoji,
-      count: meta.count,
-      hasReacted: meta.hasReacted,
-    }));
-  }, [spot.spot_reactions, currentUserId]);
-
-  const sortedComments = useMemo(() => {
-    const list = spot.spot_comments ?? [];
-    if (list.length <= 1) return list;
-    return [...list].sort(
-      (a, b) =>
-        new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
-    );
-  }, [spot.spot_comments]);
-
-  const hiddenCommentsCount = Math.max(
-    0,
-    sortedComments.length - MAX_VISIBLE_COMMENTS
-  );
-  const visibleComments =
-    showAllComments || sortedComments.length <= MAX_VISIBLE_COMMENTS
-      ? sortedComments
-      : sortedComments.slice(-MAX_VISIBLE_COMMENTS);
-
   useEffect(() => {
-    if (!emojiPickerVisible) return;
+    if (!visible) return;
     customEmojiSubmittedRef.current = false;
     pickerScale.setValue(0.9);
     Animated.spring(pickerScale, {
@@ -313,27 +379,22 @@ export function SpotPostCard({
       customEmojiInputRef.current?.focus();
     }, 120);
     return () => clearTimeout(timer);
-  }, [emojiPickerVisible, pickerScale]);
+  }, [visible, pickerScale]);
 
-  const handleOpenEmojiPicker = () => {
-    void Haptics.selectionAsync().catch(() => {});
+  const handleClose = () => {
     setCustomEmojiText('');
     setCustomEmojiError(null);
-    setEmojiPickerVisible(true);
+    onClose();
   };
 
-  const handleCloseEmojiPicker = () => {
-    setEmojiPickerVisible(false);
-    setCustomEmojiText('');
-    setCustomEmojiError(null);
-  };
-
-  const handleSelectPickerEmoji = (emoji: string) => {
+  const handlePickPreset = (emoji: string) => {
     void Haptics.notificationAsync(
       Haptics.NotificationFeedbackType.Success
     ).catch(() => {});
-    setEmojiPickerVisible(false);
-    onToggleReaction(spot.id, emoji);
+    setCustomEmojiText('');
+    setCustomEmojiError(null);
+    onClose();
+    onSelectEmoji(emoji, false);
   };
 
   const submitCustomEmoji = (rawValue: string) => {
@@ -347,25 +408,13 @@ export function SpotPostCard({
     }
 
     customEmojiSubmittedRef.current = true;
-    const alreadyReacted = reactions.some(
-      (r) => r.user_id === currentUserId && r.emoji === extracted
-    );
-
-    setEmojiPickerVisible(false);
     setCustomEmojiText('');
     setCustomEmojiError(null);
-
-    if (!alreadyReacted) {
-      void Haptics.notificationAsync(
-        Haptics.NotificationFeedbackType.Success
-      ).catch(() => {});
-      onToggleReaction(spot.id, extracted);
-    } else {
-      void Haptics.selectionAsync().catch(() => {});
-    }
+    onClose();
+    onSelectEmoji(extracted, true);
   };
 
-  const handleCustomEmojiChange = (text: string) => {
+  const handleCustomChange = (text: string) => {
     setCustomEmojiError(null);
     setCustomEmojiText(text);
     const extracted = extractFirstEmoji(text);
@@ -374,120 +423,425 @@ export function SpotPostCard({
     }
   };
 
-  const handleToggleCommentComposer = () => {
-    void Haptics.selectionAsync().catch(() => {});
-    setShowCommentComposer((prev) => {
-      const next = !prev;
-      if (next) {
-        setTimeout(() => {
-          commentInputRef.current?.focus();
-        }, 90);
-      }
-      return next;
-    });
-  };
+  return (
+    <Modal
+      visible={visible}
+      transparent
+      animationType="fade"
+      statusBarTranslucent
+      onRequestClose={handleClose}
+    >
+      <KeyboardAvoidingView
+        style={styles.modalBackdrop}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      >
+        <Pressable
+          style={StyleSheet.absoluteFill}
+          onPress={handleClose}
+          accessibilityRole="button"
+          accessibilityLabel="Tutup pemilih reaksi"
+        />
 
-  const handleSubmitComment = async () => {
-    const trimmed = commentDraft.trim();
-    if (!trimmed || submittingComment) return;
+        <Animated.View
+          style={[styles.modalWrapper, { transform: [{ scale: pickerScale }] }]}
+        >
+          <View pointerEvents="none" style={styles.modalShadow} />
+          <View style={styles.modalCard}>
+            <View style={styles.modalHeaderRow}>
+              <Text style={styles.modalTitle}>PILIH REAKSI</Text>
+              <Pressable
+                onPress={handleClose}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel="Tutup"
+                style={({ pressed }) => [
+                  styles.modalCloseButton,
+                  pressed && styles.buttonPressed,
+                ]}
+              >
+                <Text style={styles.modalCloseText}>✕</Text>
+              </Pressable>
+            </View>
 
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-    setSubmittingComment(true);
-    try {
-      const sent = await onAddComment(spot.id, trimmed);
-      if (sent) {
-        setCommentDraft('');
-      }
-    } finally {
-      setSubmittingComment(false);
-    }
-  };
+            <View style={styles.pickerGrid}>
+              {PICKER_REACTION_EMOJIS.map((emoji) => {
+                const hasReacted = reactions.some(
+                  (r) => r.user_id === currentUserId && r.emoji === emoji
+                );
+
+                return (
+                  <Pressable
+                    key={emoji}
+                    onPress={() => handlePickPreset(emoji)}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Pilih reaksi ${emoji}`}
+                    style={({ pressed }) => [
+                      styles.pickerEmojiTile,
+                      hasReacted && styles.pickerEmojiTileActive,
+                      pressed && styles.buttonPressed,
+                    ]}
+                  >
+                    <Text style={styles.pickerEmojiChar}>{emoji}</Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            <View style={styles.customEmojiSection}>
+              <Text style={styles.customEmojiLabel}>
+                Atau ketik emoji bebas dari keyboard...
+              </Text>
+              <TextInput
+                ref={customEmojiInputRef}
+                value={customEmojiText}
+                onChangeText={handleCustomChange}
+                autoFocus
+                maxLength={4}
+                placeholder="Ketuk & pilih emoji..."
+                placeholderTextColor={COLORS.inkMuted}
+                returnKeyType="send"
+                onSubmitEditing={() => submitCustomEmoji(customEmojiText)}
+                style={styles.customEmojiInput}
+              />
+              {customEmojiError ? (
+                <Text style={styles.customEmojiErrorText}>
+                  {customEmojiError}
+                </Text>
+              ) : null}
+            </View>
+          </View>
+        </Animated.View>
+      </KeyboardAvoidingView>
+    </Modal>
+  );
+}
+
+export interface AllReactionsModalProps {
+  visible: boolean;
+  groups: GroupedReaction[];
+  onClose: () => void;
+  onToggleEmoji: (emoji: string) => void;
+}
+
+/**
+ * Compact modal displaying every reaction emoji & count on a spot card.
+ */
+export function AllReactionsModal({
+  visible,
+  groups,
+  onClose,
+  onToggleEmoji,
+}: AllReactionsModalProps) {
+  const modalScale = useAnimatedValue(0.9);
+
+  useEffect(() => {
+    if (!visible) return;
+    modalScale.setValue(0.9);
+    Animated.spring(modalScale, {
+      toValue: 1,
+      useNativeDriver: Platform.OS !== 'web',
+      speed: 24,
+      bounciness: 10,
+    }).start();
+  }, [visible, modalScale]);
+
+  return (
+    <Modal
+      visible={visible}
+      transparent
+      animationType="fade"
+      statusBarTranslucent
+      onRequestClose={onClose}
+    >
+      <View style={styles.modalBackdrop}>
+        <Pressable
+          style={StyleSheet.absoluteFill}
+          onPress={onClose}
+          accessibilityRole="button"
+          accessibilityLabel="Tutup semua reaksi"
+        />
+        <Animated.View
+          style={[styles.modalWrapper, { transform: [{ scale: modalScale }] }]}
+        >
+          <View pointerEvents="none" style={styles.modalShadow} />
+          <View style={styles.modalCard}>
+            <View style={styles.modalHeaderRow}>
+              <Text style={styles.modalTitle}>SEMUA REAKSI</Text>
+              <Pressable
+                onPress={onClose}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel="Tutup"
+                style={({ pressed }) => [
+                  styles.modalCloseButton,
+                  pressed && styles.buttonPressed,
+                ]}
+              >
+                <Text style={styles.modalCloseText}>✕</Text>
+              </Pressable>
+            </View>
+
+            <Text style={styles.allReactionsHint}>
+              Ketuk emoji untuk menambah atau membatalkan reaksimu.
+            </Text>
+
+            <View style={styles.allReactionsGrid}>
+              {groups.map((group) => (
+                <ReactionPill
+                  key={group.emoji}
+                  emoji={group.emoji}
+                  count={group.count}
+                  active={group.hasReacted}
+                  onPress={() => onToggleEmoji(group.emoji)}
+                />
+              ))}
+            </View>
+          </View>
+        </Animated.View>
+      </View>
+    </Modal>
+  );
+}
+
+export interface SpotActionsModalProps {
+  visible: boolean;
+  placeName: string;
+  isOwner: boolean;
+  busy?: boolean;
+  onClose: () => void;
+  onSaveToGallery: () => void;
+  onEdit: () => void;
+  onDelete: () => void;
+}
+
+/**
+ * Retro action menu triggered by the three-dot button (`⋮`) on a spot card.
+ */
+export function SpotActionsModal({
+  visible,
+  placeName,
+  isOwner,
+  busy = false,
+  onClose,
+  onSaveToGallery,
+  onEdit,
+  onDelete,
+}: SpotActionsModalProps) {
+  const modalScale = useAnimatedValue(0.9);
+
+  useEffect(() => {
+    if (!visible) return;
+    modalScale.setValue(0.9);
+    Animated.spring(modalScale, {
+      toValue: 1,
+      useNativeDriver: Platform.OS !== 'web',
+      speed: 24,
+      bounciness: 10,
+    }).start();
+  }, [visible, modalScale]);
+
+  return (
+    <Modal
+      visible={visible}
+      transparent
+      animationType="fade"
+      statusBarTranslucent
+      onRequestClose={onClose}
+    >
+      <View style={styles.modalBackdrop}>
+        <Pressable
+          style={StyleSheet.absoluteFill}
+          onPress={onClose}
+          accessibilityRole="button"
+          accessibilityLabel="Tutup menu aksi"
+        />
+        <Animated.View
+          style={[styles.modalWrapper, { transform: [{ scale: modalScale }] }]}
+        >
+          <View pointerEvents="none" style={styles.modalShadow} />
+          <View style={styles.modalCard}>
+            <View style={styles.modalHeaderRow}>
+              <View style={styles.actionsTitleGroup}>
+                <Text style={styles.actionsEyebrow}>AKSI JEJAK</Text>
+                <Text style={styles.modalTitle} numberOfLines={1}>
+                  {placeName}
+                </Text>
+              </View>
+
+              <Pressable
+                onPress={onClose}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel="Tutup menu"
+                style={({ pressed }) => [
+                  styles.modalCloseButton,
+                  pressed && styles.buttonPressed,
+                ]}
+              >
+                <Text style={styles.modalCloseText}>✕</Text>
+              </Pressable>
+            </View>
+
+            <View style={styles.actionsList}>
+              <Pressable
+                onPress={() => {
+                  void Haptics.selectionAsync().catch(() => {});
+                  onClose();
+                  setTimeout(onSaveToGallery, 90);
+                }}
+                disabled={busy}
+                accessibilityRole="button"
+                accessibilityLabel="Simpan ke Galeri"
+                style={({ pressed }) => [
+                  styles.actionOptionRow,
+                  pressed && !busy && styles.buttonPressed,
+                  busy && styles.buttonDisabled,
+                ]}
+              >
+                <Text style={styles.actionOptionIcon}>↓</Text>
+                <Text style={styles.actionOptionText}>Simpan ke Galeri</Text>
+              </Pressable>
+
+              {isOwner ? (
+                <>
+                  <Pressable
+                    onPress={() => {
+                      void Haptics.selectionAsync().catch(() => {});
+                      onClose();
+                      setTimeout(onEdit, 90);
+                    }}
+                    disabled={busy}
+                    accessibilityRole="button"
+                    accessibilityLabel="Edit Jejak"
+                    style={({ pressed }) => [
+                      styles.actionOptionRow,
+                      pressed && !busy && styles.buttonPressed,
+                      busy && styles.buttonDisabled,
+                    ]}
+                  >
+                    <Text style={styles.actionOptionIcon}>✎</Text>
+                    <Text style={styles.actionOptionText}>Edit Jejak</Text>
+                  </Pressable>
+
+                  <Pressable
+                    onPress={() => {
+                      void Haptics.selectionAsync().catch(() => {});
+                      onClose();
+                      setTimeout(onDelete, 90);
+                    }}
+                    disabled={busy}
+                    accessibilityRole="button"
+                    accessibilityLabel="Hapus Jejak"
+                    style={({ pressed }) => [
+                      styles.actionOptionRow,
+                      styles.actionOptionRowDanger,
+                      pressed && !busy && styles.buttonPressed,
+                      busy && styles.buttonDisabled,
+                    ]}
+                  >
+                    <SymbolView
+                      name={{ ios: 'trash', android: 'delete', web: 'delete' }}
+                      size={15}
+                      tintColor={COLORS.danger}
+                    />
+                    <Text style={styles.actionOptionDangerText}>
+                      Hapus Jejak
+                    </Text>
+                  </Pressable>
+                </>
+              ) : null}
+            </View>
+          </View>
+        </Animated.View>
+      </View>
+    </Modal>
+  );
+}
+
+/**
+ * Polaroid-style Quest Log card displaying a party spot photo, author header,
+ * three-dot action menu, top-3 emoji reactions with overflow modal, and thread trigger.
+ */
+export function SpotPostCard({
+  spot,
+  currentUserId,
+  nowMs,
+  onToggleReaction,
+  onOpenThread,
+  onEdit,
+  onDelete,
+  deleting = false,
+}: SpotPostCardProps) {
+  const { showAlert } = useAlert();
+  const polaroidShotRef = useRef<ViewShotRef | null>(null);
+
+  const [savingPolaroid, setSavingPolaroid] = useState(false);
+  const [actionsMenuVisible, setActionsMenuVisible] = useState(false);
+  const [emojiPickerVisible, setEmojiPickerVisible] = useState(false);
+  const [allReactionsVisible, setAllReactionsVisible] = useState(false);
+
+  const author = resolveSpotProfile(spot.profiles);
+  const authorName = author?.username?.trim() || 'Penjelajah';
+  const avatarColor = author?.avatar_color || COLORS.primary;
+  const isOwner = spot.user_id === currentUserId;
+  const reactions = useMemo(
+    () => spot.spot_reactions ?? [],
+    [spot.spot_reactions]
+  );
+  const commentsCount = spot.spot_comments?.length ?? 0;
+  const relativeTime = formatRelativeTime(spot.created_at, nowMs);
+  const polaroidDate = formatPolaroidDate(spot.created_at);
+  const trimmedCaption = spot.caption?.trim() ?? '';
+  const categoryMeta = getSpotCategoryMeta(spot.category);
+
+  const sortedReactionGroups = useMemo(
+    () => groupAndSortReactions(reactions, currentUserId),
+    [reactions, currentUserId]
+  );
+
+  const visibleReactionGroups = sortedReactionGroups.slice(
+    0,
+    MAX_FEED_REACTIONS
+  );
+  const overflowCount = Math.max(
+    0,
+    sortedReactionGroups.length - MAX_FEED_REACTIONS
+  );
 
   const handleSaveToGallery = async () => {
     if (savingPolaroid) return;
+    setSavingPolaroid(true);
+    try {
+      await saveViewShotToGallery(
+        polaroidShotRef,
+        spot.place_name,
+        showAlert
+      );
+    } finally {
+      setSavingPolaroid(false);
+    }
+  };
 
-    if (Platform.OS === 'web') {
-      showAlert({
-        title: 'Khusus Aplikasi HP',
-        message:
-          'Simpan kartu Polaroid ke galeri tersedia di aplikasi Android dan iOS.',
-      });
+  const handleSelectPickerEmoji = (
+    emoji: string,
+    fromKeyboardInput = false
+  ) => {
+    if (fromKeyboardInput) {
+      const alreadyReacted = reactions.some(
+        (r) => r.user_id === currentUserId && r.emoji === emoji
+      );
+      if (!alreadyReacted) {
+        void Haptics.notificationAsync(
+          Haptics.NotificationFeedbackType.Success
+        ).catch(() => {});
+        onToggleReaction(spot.id, emoji);
+      } else {
+        void Haptics.selectionAsync().catch(() => {});
+      }
       return;
     }
 
-    void Haptics.selectionAsync().catch(() => {});
-    setSavingPolaroid(true);
-
-    let capturedUri: string | null = null;
-    try {
-      const { status, canAskAgain } = await requestPermissionsAsync(true, [
-        'photo',
-      ]);
-
-      if (status !== 'granted') {
-        void Haptics.notificationAsync(
-          Haptics.NotificationFeedbackType.Warning
-        ).catch(() => {});
-
-        if (!canAskAgain) {
-          showAlert({
-            title: 'Izin Galeri Dimatikan',
-            message:
-              'Nyalakan izin foto/galeri di pengaturan HP supaya kartu Polaroid bisa disimpan.',
-            buttons: [
-              { text: 'Nanti', style: 'cancel' },
-              {
-                text: 'Buka Pengaturan',
-                onPress: () => {
-                  void Linking.openSettings();
-                },
-              },
-            ],
-          });
-        } else {
-          showAlert({
-            title: 'Izin Galeri Dibutuhkan',
-            message:
-              'Izinkan akses galeri agar kartu Polaroid ini bisa disimpan ke HP-mu.',
-          });
-        }
-        return;
-      }
-
-      const shotNode = polaroidShotRef.current;
-      if (!shotNode) {
-        throw new Error('Polaroid frame belum siap.');
-      }
-
-      capturedUri = await shotNode.capture();
-      await Asset.create(capturedUri);
-
-      void Haptics.notificationAsync(
-        Haptics.NotificationFeedbackType.Success
-      ).catch(() => {});
-      showAlert({
-        title: 'Tersimpan di Galeri!',
-        message: `Kartu Polaroid "${spot.place_name}" berhasil disimpan ke galeri HP-mu.`,
-      });
-    } catch {
-      void Haptics.notificationAsync(
-        Haptics.NotificationFeedbackType.Error
-      ).catch(() => {});
-      showAlert({
-        title: 'Gagal Menyimpan',
-        message:
-          'Kartu Polaroid belum berhasil disimpan ke galeri. Coba lagi ya.',
-      });
-    } finally {
-      if (capturedUri) {
-        try {
-          releaseCapture(capturedUri);
-        } catch {
-          // Abaikan kegagalan pembersihan berkas sementara.
-        }
-      }
-      setSavingPolaroid(false);
-    }
+    onToggleReaction(spot.id, emoji);
   };
 
   return (
@@ -510,125 +864,96 @@ export function SpotPostCard({
           </View>
         </View>
 
-        <View style={styles.headerActions}>
-          <Pressable
-            onPress={() => void handleSaveToGallery()}
-            disabled={savingPolaroid || deleting}
-            accessibilityRole="button"
-            accessibilityLabel="Simpan kartu Polaroid ke galeri"
-            style={({ pressed }) => [
-              styles.downloadButton,
-              pressed && styles.buttonPressed,
-              savingPolaroid && styles.buttonDisabled,
-            ]}
-          >
-            {savingPolaroid ? (
-              <ActivityIndicator size="small" color={COLORS.ink} />
-            ) : (
-              <Text style={styles.downloadIcon}>↓</Text>
-            )}
-          </Pressable>
-
-          {isOwner ? (
-            <>
-              <Pressable
-                onPress={() => onEdit(spot)}
-                disabled={deleting || savingPolaroid}
-                accessibilityRole="button"
-                accessibilityLabel="Edit postingan"
-                style={({ pressed }) => [
-                  styles.editButton,
-                  pressed && styles.buttonPressed,
-                  deleting && styles.buttonDisabled,
-                ]}
-              >
-                <Text style={styles.editIcon}>✎</Text>
-                <Text style={styles.editText}>EDIT</Text>
-              </Pressable>
-
-              <Pressable
-                onPress={() => onDelete(spot)}
-                disabled={deleting || savingPolaroid}
-                accessibilityRole="button"
-                accessibilityLabel="Hapus postingan"
-                style={({ pressed }) => [
-                  styles.deleteButton,
-                  pressed && styles.buttonPressed,
-                  deleting && styles.buttonDisabled,
-                ]}
-              >
-                <SymbolView
-                  name={{ ios: 'trash', android: 'delete', web: 'delete' }}
-                  size={13}
-                  tintColor={COLORS.danger}
-                />
-                <Text style={styles.deleteText}>
-                  {deleting ? '...' : 'Hapus'}
-                </Text>
-              </Pressable>
-            </>
-          ) : null}
-        </View>
+        <Pressable
+          onPress={() => {
+            void Haptics.selectionAsync().catch(() => {});
+            setActionsMenuVisible(true);
+          }}
+          disabled={savingPolaroid || deleting}
+          accessibilityRole="button"
+          accessibilityLabel="Menu aksi postingan"
+          style={({ pressed }) => [
+            styles.moreButton,
+            pressed && styles.buttonPressed,
+            (savingPolaroid || deleting) && styles.buttonDisabled,
+          ]}
+        >
+          {savingPolaroid || deleting ? (
+            <ActivityIndicator size="small" color={COLORS.ink} />
+          ) : (
+            <Text style={styles.moreIcon}>⋮</Text>
+          )}
+        </Pressable>
       </View>
 
-      <ViewShot
-        ref={polaroidShotRef}
-        options={{ format: 'png', quality: 1, result: 'tmpfile' }}
-        style={styles.polaroidCaptureArea}
+      <Pressable
+        onPress={() => {
+          void Haptics.selectionAsync().catch(() => {});
+          onOpenThread(spot);
+        }}
+        accessibilityRole="button"
+        accessibilityLabel={`Buka utas diskusi ${spot.place_name}`}
+        style={({ pressed }) => [pressed && styles.polaroidPressed]}
       >
-        <View collapsable={false} style={styles.polaroidCaptureInner}>
-          <View style={styles.photoFrame}>
-            <FilteredSpotImage
-              uri={spot.photo_url}
-              style={styles.photo}
-              contentFit="cover"
-              transition={200}
-            />
-          </View>
+        <ViewShot
+          ref={polaroidShotRef}
+          options={{ format: 'png', quality: 1, result: 'tmpfile' }}
+          style={styles.polaroidCaptureArea}
+        >
+          <View collapsable={false} style={styles.polaroidCaptureInner}>
+            <View style={styles.photoFrame}>
+              <FilteredSpotImage
+                uri={spot.photo_url}
+                style={styles.photo}
+                contentFit="cover"
+                transition={200}
+              />
+            </View>
 
-          <View style={styles.polaroidBody}>
-            <View style={styles.locationBlock}>
-              <Text style={styles.placeName}>{spot.place_name}</Text>
-              {spot.area_name || categoryMeta ? (
-                <View style={styles.areaCategoryRow}>
-                  {spot.area_name ? (
-                    <Text style={styles.areaName} numberOfLines={1}>
-                      📍 {spot.area_name}
-                    </Text>
-                  ) : null}
-                  {categoryMeta ? (
-                    <View
-                      style={[
-                        styles.categoryMiniBadge,
-                        { backgroundColor: categoryMeta.bgColor },
-                      ]}
-                    >
-                      <Text style={styles.categoryMiniText}>
-                        {categoryMeta.emoji} {categoryMeta.label}
+            <View style={styles.polaroidBody}>
+              <View style={styles.locationBlock}>
+                <Text style={styles.placeName}>{spot.place_name}</Text>
+                {spot.area_name || categoryMeta ? (
+                  <View style={styles.areaCategoryRow}>
+                    {spot.area_name ? (
+                      <Text style={styles.areaName} numberOfLines={1}>
+                        📍 {spot.area_name}
                       </Text>
-                    </View>
-                  ) : null}
-                </View>
+                    ) : null}
+                    {categoryMeta ? (
+                      <View
+                        style={[
+                          styles.categoryMiniBadge,
+                          { backgroundColor: categoryMeta.bgColor },
+                        ]}
+                      >
+                        <Text style={styles.categoryMiniText}>
+                          {categoryMeta.emoji} {categoryMeta.label}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                ) : null}
+              </View>
+
+              {trimmedCaption.length > 0 ? (
+                <Text style={styles.caption}>{trimmedCaption}</Text>
               ) : null}
-            </View>
 
-            {trimmedCaption.length > 0 ? (
-              <Text style={styles.caption}>{trimmedCaption}</Text>
-            ) : null}
-
-            <View style={styles.polaroidStampRow}>
-              <Text style={styles.polaroidStampAuthor} numberOfLines={1}>
-                JEJAK • {authorName}
-              </Text>
-              <Text style={styles.polaroidStampDate}>{polaroidDate}</Text>
+              <View style={styles.polaroidStampRow}>
+                <Text style={styles.polaroidStampAuthor} numberOfLines={1}>
+                  JEJAK • {authorName}
+                </Text>
+                <Text style={styles.polaroidStampDate}>{polaroidDate}</Text>
+              </View>
             </View>
           </View>
-        </View>
-      </ViewShot>
+        </ViewShot>
+      </Pressable>
 
       <View style={styles.reactionBar}>
         <View style={styles.reactionGroup}>
-          {reactionGroups.map((group) => (
+          {visibleReactionGroups.map((group) => (
             <ReactionPill
               key={group.emoji}
               emoji={group.emoji}
@@ -638,8 +963,28 @@ export function SpotPostCard({
             />
           ))}
 
+          {overflowCount > 0 ? (
+            <Pressable
+              onPress={() => {
+                void Haptics.selectionAsync().catch(() => {});
+                setAllReactionsVisible(true);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={`Lihat ${overflowCount} reaksi lainnya`}
+              style={({ pressed }) => [
+                styles.overflowReactionPill,
+                pressed && styles.buttonPressed,
+              ]}
+            >
+              <Text style={styles.overflowReactionText}>+{overflowCount}</Text>
+            </Pressable>
+          ) : null}
+
           <Pressable
-            onPress={handleOpenEmojiPicker}
+            onPress={() => {
+              void Haptics.selectionAsync().catch(() => {});
+              setEmojiPickerVisible(true);
+            }}
             accessibilityRole="button"
             accessibilityLabel="Tambah reaksi emoji"
             style={({ pressed }) => [
@@ -652,228 +997,47 @@ export function SpotPostCard({
         </View>
 
         <Pressable
-          onPress={handleToggleCommentComposer}
+          onPress={() => {
+            void Haptics.selectionAsync().catch(() => {});
+            onOpenThread(spot);
+          }}
           accessibilityRole="button"
-          accessibilityLabel="Buka kolom catatan"
+          accessibilityLabel={`Buka komentar (${commentsCount})`}
           style={({ pressed }) => [
             styles.commentToggleButton,
-            showCommentComposer && styles.commentToggleButtonActive,
             pressed && styles.buttonPressed,
           ]}
         >
           <Text style={styles.commentToggleEmoji}>💬</Text>
-          {sortedComments.length > 0 ? (
-            <Text style={styles.commentToggleCount}>
-              {sortedComments.length}
-            </Text>
-          ) : null}
+          <Text style={styles.commentToggleCount}>{commentsCount}</Text>
         </Pressable>
       </View>
 
-      {sortedComments.length > 0 || showCommentComposer ? (
-        <View style={styles.stickyNoteBox}>
-          {hiddenCommentsCount > 0 ? (
-            <Pressable
-              onPress={() => {
-                void Haptics.selectionAsync().catch(() => {});
-                setShowAllComments((prev) => !prev);
-              }}
-              accessibilityRole="button"
-              style={({ pressed }) => [
-                styles.viewAllCommentsButton,
-                pressed && styles.buttonPressed,
-              ]}
-            >
-              <Text style={styles.viewAllCommentsText}>
-                {showAllComments
-                  ? 'Sembunyikan catatan lama'
-                  : `Lihat semua ${sortedComments.length} catatan`}
-              </Text>
-            </Pressable>
-          ) : null}
+      <SpotActionsModal
+        visible={actionsMenuVisible}
+        placeName={spot.place_name}
+        isOwner={isOwner}
+        busy={savingPolaroid || deleting}
+        onClose={() => setActionsMenuVisible(false)}
+        onSaveToGallery={() => void handleSaveToGallery()}
+        onEdit={() => onEdit(spot)}
+        onDelete={() => onDelete(spot)}
+      />
 
-          {visibleComments.map((comment) => {
-            const commentAuthor = resolveProfile(comment.profiles);
-            const commentAuthorName =
-              commentAuthor?.username?.trim() || 'Penjelajah';
-            const canDeleteComment =
-              comment.user_id === currentUserId || isPartyLeader;
-            const isDeletingThisComment = deletingCommentId === comment.id;
+      <AllReactionsModal
+        visible={allReactionsVisible}
+        groups={sortedReactionGroups}
+        onClose={() => setAllReactionsVisible(false)}
+        onToggleEmoji={(emoji) => onToggleReaction(spot.id, emoji)}
+      />
 
-            return (
-              <View key={comment.id} style={styles.commentRow}>
-                <RetroAvatar
-                  avatarId={commentAuthor?.avatar_url}
-                  username={commentAuthorName}
-                  fallbackColor={commentAuthor?.avatar_color || COLORS.secondary}
-                  size={22}
-                  rounded={6}
-                />
-
-                <View style={styles.commentContentWrap}>
-                  <View style={styles.commentMetaRow}>
-                    <Text style={styles.commentAuthorName} numberOfLines={1}>
-                      {commentAuthorName}
-                    </Text>
-                    <Text style={styles.commentTimeText}>
-                      {formatRelativeTime(comment.created_at, nowMs)}
-                    </Text>
-                  </View>
-                  <Text style={styles.commentText}>{comment.content}</Text>
-                </View>
-
-                {canDeleteComment ? (
-                  <Pressable
-                    onPress={() => onDeleteComment(spot.id, comment)}
-                    disabled={isDeletingThisComment}
-                    hitSlop={6}
-                    accessibilityRole="button"
-                    accessibilityLabel={`Hapus catatan dari ${commentAuthorName}`}
-                    style={({ pressed }) => [
-                      styles.commentDeleteButton,
-                      pressed && styles.buttonPressed,
-                      isDeletingThisComment && styles.buttonDisabled,
-                    ]}
-                  >
-                    <Text style={styles.commentDeleteText}>
-                      {isDeletingThisComment ? '…' : '×'}
-                    </Text>
-                  </Pressable>
-                ) : null}
-              </View>
-            );
-          })}
-
-          {showCommentComposer ? (
-            <View style={styles.commentComposerRow}>
-              <TextInput
-                ref={commentInputRef}
-                value={commentDraft}
-                onChangeText={setCommentDraft}
-                placeholder="Tulis catatan singkat..."
-                placeholderTextColor={COLORS.inkMuted}
-                maxLength={MAX_COMMENT_LENGTH}
-                editable={!submittingComment}
-                returnKeyType="send"
-                onSubmitEditing={() => void handleSubmitComment()}
-                style={styles.commentInput}
-              />
-
-              <Pressable
-                onPress={() => void handleSubmitComment()}
-                disabled={submittingComment || commentDraft.trim().length === 0}
-                accessibilityRole="button"
-                accessibilityLabel="Kirim catatan"
-                style={({ pressed }) => [
-                  styles.commentSendButton,
-                  (submittingComment || commentDraft.trim().length === 0) &&
-                    styles.buttonDisabled,
-                  pressed && styles.buttonPressed,
-                ]}
-              >
-                {submittingComment ? (
-                  <ActivityIndicator size="small" color={COLORS.ink} />
-                ) : (
-                  <Text style={styles.commentSendText}>KIRIM</Text>
-                )}
-              </Pressable>
-            </View>
-          ) : null}
-        </View>
-      ) : null}
-
-      <Modal
+      <EmojiPickerModal
         visible={emojiPickerVisible}
-        transparent
-        animationType="fade"
-        statusBarTranslucent
-        onRequestClose={handleCloseEmojiPicker}
-      >
-        <KeyboardAvoidingView
-          style={styles.pickerBackdrop}
-          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-        >
-          <Pressable
-            style={StyleSheet.absoluteFill}
-            onPress={handleCloseEmojiPicker}
-            accessibilityRole="button"
-            accessibilityLabel="Tutup pemilih reaksi"
-          />
-
-          <Animated.View
-            style={[
-              styles.pickerWrapper,
-              { transform: [{ scale: pickerScale }] },
-            ]}
-          >
-            <View pointerEvents="none" style={styles.pickerShadow} />
-            <View style={styles.pickerCard}>
-              <View style={styles.pickerHeaderRow}>
-                <Text style={styles.pickerTitle}>PILIH REAKSI</Text>
-                <Pressable
-                  onPress={handleCloseEmojiPicker}
-                  hitSlop={8}
-                  accessibilityRole="button"
-                  accessibilityLabel="Tutup"
-                  style={({ pressed }) => [
-                    styles.pickerCloseButton,
-                    pressed && styles.buttonPressed,
-                  ]}
-                >
-                  <Text style={styles.pickerCloseText}>✕</Text>
-                </Pressable>
-              </View>
-
-              <View style={styles.pickerGrid}>
-                {PICKER_REACTION_EMOJIS.map((emoji) => {
-                  const hasReacted = reactions.some(
-                    (r) => r.user_id === currentUserId && r.emoji === emoji
-                  );
-
-                  return (
-                    <Pressable
-                      key={emoji}
-                      onPress={() => handleSelectPickerEmoji(emoji)}
-                      accessibilityRole="button"
-                      accessibilityLabel={`Pilih reaksi ${emoji}`}
-                      style={({ pressed }) => [
-                        styles.pickerEmojiTile,
-                        hasReacted && styles.pickerEmojiTileActive,
-                        pressed && styles.buttonPressed,
-                      ]}
-                    >
-                      <Text style={styles.pickerEmojiChar}>{emoji}</Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-
-              <View style={styles.customEmojiSection}>
-                <Text style={styles.customEmojiLabel}>
-                  Atau ketik emoji bebas dari keyboard...
-                </Text>
-                <TextInput
-                  ref={customEmojiInputRef}
-                  value={customEmojiText}
-                  onChangeText={handleCustomEmojiChange}
-                  autoFocus
-                  maxLength={4}
-                  placeholder="Ketuk & pilih emoji..."
-                  placeholderTextColor={COLORS.inkMuted}
-                  returnKeyType="send"
-                  onSubmitEditing={() => submitCustomEmoji(customEmojiText)}
-                  style={styles.customEmojiInput}
-                />
-                {customEmojiError ? (
-                  <Text style={styles.customEmojiErrorText}>
-                    {customEmojiError}
-                  </Text>
-                ) : null}
-              </View>
-            </View>
-          </Animated.View>
-        </KeyboardAvoidingView>
-      </Modal>
+        reactions={reactions}
+        currentUserId={currentUserId}
+        onClose={() => setEmojiPickerVisible(false)}
+        onSelectEmoji={handleSelectPickerEmoji}
+      />
     </RetroCard>
   );
 }
@@ -912,59 +1076,22 @@ const styles = StyleSheet.create({
     fontSize: 11,
     color: COLORS.inkMuted,
   },
-  headerActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-  },
-  downloadButton: {
-    width: 30,
-    height: 30,
+  moreButton: {
+    width: 32,
+    height: 32,
     backgroundColor: COLORS.surfaceMuted,
-    borderWidth: 1.5,
+    borderWidth: 2,
     borderColor: COLORS.ink,
-    borderRadius: 8,
+    borderRadius: 9,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  downloadIcon: {
+  moreIcon: {
     fontFamily: FONTS.pixelBold,
-    fontSize: 14,
+    fontSize: 15,
+    lineHeight: 17,
     color: COLORS.ink,
     includeFontPadding: false,
-  },
-  editButton: {
-    height: 30,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 3,
-    backgroundColor: '#E9B84A',
-    borderWidth: 1.5,
-    borderColor: COLORS.ink,
-    borderRadius: 8,
-    paddingHorizontal: 7,
-  },
-  editIcon: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: COLORS.ink,
-  },
-  editText: {
-    fontFamily: FONTS.pixelBold,
-    fontSize: 9,
-    color: COLORS.ink,
-    includeFontPadding: false,
-  },
-  deleteButton: {
-    height: 30,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 3,
-    backgroundColor: '#FBE8EA',
-    borderWidth: 1.5,
-    borderColor: COLORS.danger,
-    borderRadius: 8,
-    paddingHorizontal: 7,
   },
   buttonPressed: {
     opacity: 0.75,
@@ -972,10 +1099,8 @@ const styles = StyleSheet.create({
   buttonDisabled: {
     opacity: 0.55,
   },
-  deleteText: {
-    fontFamily: FONTS.monoBold,
-    fontSize: 11,
-    color: COLORS.danger,
+  polaroidPressed: {
+    opacity: 0.94,
   },
   polaroidCaptureArea: {
     backgroundColor: COLORS.surface,
@@ -1078,7 +1203,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     flexWrap: 'wrap',
     alignItems: 'center',
-    gap: 7,
+    gap: 6,
   },
   reactionPill: {
     flexDirection: 'row',
@@ -1088,7 +1213,7 @@ const styles = StyleSheet.create({
     borderWidth: 2,
     borderColor: COLORS.ink,
     borderRadius: 10,
-    paddingHorizontal: 10,
+    paddingHorizontal: 9,
     paddingVertical: 6,
   },
   reactionEmoji: {
@@ -1101,6 +1226,22 @@ const styles = StyleSheet.create({
   },
   reactionCountActive: {
     color: COLORS.ink,
+  },
+  overflowReactionPill: {
+    height: 34,
+    backgroundColor: '#FAF0C8',
+    borderWidth: 2,
+    borderColor: COLORS.ink,
+    borderRadius: 10,
+    paddingHorizontal: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  overflowReactionText: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 10,
+    color: COLORS.ink,
+    includeFontPadding: false,
   },
   addReactionButton: {
     width: 34,
@@ -1121,16 +1262,13 @@ const styles = StyleSheet.create({
   commentToggleButton: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
+    gap: 5,
     height: 34,
     backgroundColor: COLORS.surface,
     borderWidth: 2,
     borderColor: COLORS.ink,
     borderRadius: 10,
     paddingHorizontal: 10,
-  },
-  commentToggleButtonActive: {
-    backgroundColor: '#FAF0C8',
   },
   commentToggleEmoji: {
     fontSize: 14,
@@ -1140,125 +1278,21 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: COLORS.ink,
   },
-  stickyNoteBox: {
-    marginTop: 10,
-    backgroundColor: '#FDF6DC',
-    borderWidth: 2,
-    borderColor: COLORS.ink,
-    borderRadius: 11,
-    paddingHorizontal: 10,
-    paddingVertical: 9,
-    gap: 8,
-  },
-  viewAllCommentsButton: {
-    alignSelf: 'flex-start',
-    paddingVertical: 1,
-  },
-  viewAllCommentsText: {
-    fontFamily: FONTS.monoBold,
-    fontSize: 11,
-    color: COLORS.secondary,
-    textDecorationLine: 'underline',
-  },
-  commentRow: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: 8,
-  },
-  commentContentWrap: {
-    flex: 1,
-    minWidth: 0,
-    gap: 1,
-  },
-  commentMetaRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  commentAuthorName: {
-    flexShrink: 1,
-    fontFamily: FONTS.monoBold,
-    fontSize: 11,
-    color: COLORS.ink,
-  },
-  commentTimeText: {
-    fontFamily: FONTS.mono,
-    fontSize: 10,
-    color: COLORS.inkMuted,
-  },
-  commentText: {
-    fontFamily: FONTS.mono,
-    fontSize: 12,
-    lineHeight: 17,
-    color: COLORS.ink,
-  },
-  commentDeleteButton: {
-    width: 22,
-    height: 22,
-    borderRadius: 6,
-    backgroundColor: '#FBE8EA',
-    borderWidth: 1.5,
-    borderColor: COLORS.danger,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  commentDeleteText: {
-    fontFamily: FONTS.monoBold,
-    fontSize: 13,
-    lineHeight: 15,
-    color: COLORS.danger,
-  },
-  commentComposerRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 7,
-    paddingTop: 2,
-  },
-  commentInput: {
-    flex: 1,
-    minHeight: 36,
-    backgroundColor: COLORS.surface,
-    borderWidth: 1.5,
-    borderColor: COLORS.ink,
-    borderRadius: 9,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    fontFamily: FONTS.mono,
-    fontSize: 12,
-    color: COLORS.ink,
-  },
-  commentSendButton: {
-    height: 36,
-    minWidth: 60,
-    backgroundColor: '#E9B84A',
-    borderWidth: 1.5,
-    borderColor: COLORS.ink,
-    borderRadius: 9,
-    paddingHorizontal: 10,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  commentSendText: {
-    fontFamily: FONTS.pixelBold,
-    fontSize: 10,
-    color: COLORS.ink,
-    includeFontPadding: false,
-  },
-  pickerBackdrop: {
+  modalBackdrop: {
     flex: 1,
     backgroundColor: 'rgba(45, 42, 46, 0.55)',
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 22,
   },
-  pickerWrapper: {
+  modalWrapper: {
     width: '100%',
     maxWidth: 360,
     position: 'relative',
     paddingRight: 4,
     paddingBottom: 4,
   },
-  pickerShadow: {
+  modalShadow: {
     position: 'absolute',
     top: 4,
     left: 4,
@@ -1267,7 +1301,7 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.ink,
     borderRadius: 16,
   },
-  pickerCard: {
+  modalCard: {
     backgroundColor: COLORS.background,
     borderWidth: 3,
     borderColor: COLORS.ink,
@@ -1276,19 +1310,19 @@ const styles = StyleSheet.create({
     paddingVertical: 16,
     gap: 12,
   },
-  pickerHeaderRow: {
+  modalHeaderRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 8,
   },
-  pickerTitle: {
+  modalTitle: {
     fontFamily: FONTS.pixelBold,
     fontSize: 15,
     color: COLORS.ink,
     includeFontPadding: false,
   },
-  pickerCloseButton: {
+  modalCloseButton: {
     width: 28,
     height: 28,
     borderRadius: 8,
@@ -1298,7 +1332,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  pickerCloseText: {
+  modalCloseText: {
     fontFamily: FONTS.monoBold,
     fontSize: 13,
     color: COLORS.ink,
@@ -1348,6 +1382,64 @@ const styles = StyleSheet.create({
   customEmojiErrorText: {
     fontFamily: FONTS.mono,
     fontSize: 11,
+    color: COLORS.danger,
+  },
+  allReactionsHint: {
+    fontFamily: FONTS.mono,
+    fontSize: 11.5,
+    color: COLORS.inkMuted,
+  },
+  allReactionsGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  actionsTitleGroup: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  actionsEyebrow: {
+    fontFamily: FONTS.pixel,
+    fontSize: 9,
+    color: COLORS.primary,
+    letterSpacing: 1,
+    includeFontPadding: false,
+  },
+  actionsList: {
+    gap: 8,
+  },
+  actionOptionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: COLORS.surface,
+    borderWidth: 2,
+    borderColor: COLORS.ink,
+    borderRadius: 11,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+  },
+  actionOptionRowDanger: {
+    backgroundColor: '#FBE8EA',
+    borderColor: COLORS.danger,
+  },
+  actionOptionIcon: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 14,
+    color: COLORS.ink,
+    width: 18,
+    textAlign: 'center',
+    includeFontPadding: false,
+  },
+  actionOptionText: {
+    fontFamily: FONTS.monoBold,
+    fontSize: 13,
+    color: COLORS.ink,
+  },
+  actionOptionDangerText: {
+    fontFamily: FONTS.monoBold,
+    fontSize: 13,
     color: COLORS.danger,
   },
 });

@@ -46,6 +46,7 @@ function RootNavigator({ fontsReady }: { fontsReady: boolean }) {
     const inAuthGroup = segments[0] === '(auth)';
     const authScreen = segments[1];
     const inTabsGroup = segments[0] === '(tabs)';
+    const inSpotRoute = segments[0] === 'spot';
     const isAddingParty =
       inAuthGroup && authScreen === 'party' && params.mode === 'add';
 
@@ -63,7 +64,7 @@ function RootNavigator({ fontsReady }: { fontsReady: boolean }) {
       return;
     }
 
-    if (!inTabsGroup && !isAddingParty) {
+    if (!inTabsGroup && !isAddingParty && !inSpotRoute) {
       router.replace('/');
     }
   }, [
@@ -86,6 +87,7 @@ function RootNavigator({ fontsReady }: { fontsReady: boolean }) {
       >
         <Stack.Screen name="(auth)" />
         <Stack.Screen name="(tabs)" />
+        <Stack.Screen name="spot/[id]" />
       </Stack>
 
       {isLoading ? (

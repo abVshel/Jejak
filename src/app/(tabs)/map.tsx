@@ -80,6 +80,16 @@ interface SpotCluster {
 
 interface LeafletWebViewHandle {
   injectJavaScript: (script: string) => void;
+  reload: () => void;
+}
+
+interface SerializedMapCluster {
+  id: string;
+  placeName: string;
+  latitude: number;
+  longitude: number;
+  color: string;
+  count: number;
 }
 
 type MapBridgeMessage =
@@ -484,6 +494,12 @@ function buildLeafletMapHtml(config: InitialMapConfig): string {
 </html>`;
 }
 
+const STATIC_LEAFLET_HTML = buildLeafletMapHtml({
+  latitude: DEFAULT_MALANG_CENTER.latitude,
+  longitude: DEFAULT_MALANG_CENTER.longitude,
+  zoom: DEFAULT_CITY_ZOOM,
+});
+
 async function fetchPartyMapSpots(partyId: string): Promise<{
   spots: MapSpotItem[];
   hasError: boolean;
@@ -561,13 +577,23 @@ export default function MapScreen() {
   const webViewRef = useRef<LeafletWebViewHandle | null>(null);
   const carouselRef = useRef<FlatList<MapSpotItem> | null>(null);
   const lastLatestSpotIdRef = useRef<string | null>(null);
+  const hasInitialFlyRef = useRef(false);
+  const latestBridgeStateRef = useRef<{
+    clusters: SerializedMapCluster[];
+    selectedKey: string | null;
+    userCoords: Coordinates | null;
+    initialCenter: InitialMapConfig | null;
+  }>({
+    clusters: [],
+    selectedKey: null,
+    userCoords: null,
+    initialCenter: null,
+  });
 
   const [spots, setSpots] = useState<MapSpotItem[]>([]);
   const [selectedCategory, setSelectedCategory] = useState<SpotCategory | null>(
     null
   );
-  const [initialMapConfig, setInitialMapConfig] =
-    useState<InitialMapConfig | null>(null);
   const [isMapReady, setIsMapReady] = useState(false);
   const [selectedClusterId, setSelectedClusterId] = useState<string | null>(
     null
@@ -592,6 +618,22 @@ export default function MapScreen() {
     () => groupSpotsIntoClusters(filteredSpots),
     [filteredSpots]
   );
+  const serializedClusters = useMemo<SerializedMapCluster[]>(
+    () =>
+      spotClusters.map((cluster) => {
+        const leadSpot = cluster.spots[0];
+        const author = getSpotAuthor(leadSpot);
+        return {
+          id: cluster.id,
+          placeName: leadSpot.place_name,
+          latitude: cluster.latitude,
+          longitude: cluster.longitude,
+          color: author?.avatar_color || COLORS.primary,
+          count: cluster.spots.length,
+        };
+      }),
+    [spotClusters]
+  );
   const selectedCluster = useMemo(
     () =>
       spotClusters.find((cluster) => cluster.id === selectedClusterId) ?? null,
@@ -608,14 +650,37 @@ export default function MapScreen() {
       : 0;
   const activeSpot = clusterSpots[safeSlideIndex] ?? null;
 
-  const leafletHtml = useMemo(() => {
-    if (!initialMapConfig) return null;
-    return buildLeafletMapHtml(initialMapConfig);
-  }, [initialMapConfig]);
-
   const runMapScript = useCallback((scriptBody: string) => {
     webViewRef.current?.injectJavaScript(`(function(){${scriptBody}})();true;`);
   }, []);
+
+  const pushLatestStateToWebView = useCallback(
+    (flyToInitialIfNeeded: boolean) => {
+      const state = latestBridgeStateRef.current;
+      const parts = [
+        'if(window.__jejakMap){',
+        `window.__jejakMap.setSpots(${JSON.stringify(state.clusters)});`,
+        `window.__jejakMap.setSelectedSpot(${JSON.stringify(state.selectedKey)});`,
+      ];
+
+      if (state.userCoords) {
+        parts.push(
+          `window.__jejakMap.setUserLocation(${state.userCoords.latitude},${state.userCoords.longitude});`
+        );
+      }
+
+      if (flyToInitialIfNeeded && state.initialCenter) {
+        hasInitialFlyRef.current = true;
+        parts.push(
+          `window.__jejakMap.flyTo(${state.initialCenter.latitude},${state.initialCenter.longitude},${state.initialCenter.zoom});`
+        );
+      }
+
+      parts.push('}');
+      runMapScript(parts.join(''));
+    },
+    [runMapScript]
+  );
 
   useFocusEffect(
     useCallback(() => {
@@ -645,44 +710,43 @@ export default function MapScreen() {
         }
 
         const latestSpot = nextSpots[0] ?? null;
-
-        setInitialMapConfig((prev) => {
-          if (prev) return prev;
-          if (latestSpot) {
-            lastLatestSpotIdRef.current = latestSpot.id;
-            return {
-              latitude: latestSpot.latitude,
-              longitude: latestSpot.longitude,
-              zoom: INITIAL_SPOT_ZOOM,
-            };
-          }
-          if (nextUserCoords) {
-            return {
-              latitude: nextUserCoords.latitude,
-              longitude: nextUserCoords.longitude,
-              zoom: INITIAL_SPOT_ZOOM,
-            };
-          }
-          return {
+        if (latestSpot) {
+          latestBridgeStateRef.current.initialCenter = {
+            latitude: latestSpot.latitude,
+            longitude: latestSpot.longitude,
+            zoom: INITIAL_SPOT_ZOOM,
+          };
+        } else if (nextUserCoords) {
+          latestBridgeStateRef.current.initialCenter = {
+            latitude: nextUserCoords.latitude,
+            longitude: nextUserCoords.longitude,
+            zoom: INITIAL_SPOT_ZOOM,
+          };
+        } else {
+          latestBridgeStateRef.current.initialCenter = {
             latitude: DEFAULT_MALANG_CENTER.latitude,
             longitude: DEFAULT_MALANG_CENTER.longitude,
             zoom: DEFAULT_CITY_ZOOM,
           };
-        });
+        }
 
         if (
           latestSpot &&
-          lastLatestSpotIdRef.current !== null &&
           latestSpot.id !== lastLatestSpotIdRef.current
         ) {
           lastLatestSpotIdRef.current = latestSpot.id;
+          hasInitialFlyRef.current = true;
           runMapScript(
             `window.__jejakMap&&window.__jejakMap.flyTo(${latestSpot.latitude},${latestSpot.longitude},${INITIAL_SPOT_ZOOM});`
           );
-        } else if (latestSpot && lastLatestSpotIdRef.current === null) {
-          lastLatestSpotIdRef.current = latestSpot.id;
+        } else if (
+          !hasInitialFlyRef.current &&
+          latestBridgeStateRef.current.initialCenter
+        ) {
+          const target = latestBridgeStateRef.current.initialCenter;
+          hasInitialFlyRef.current = true;
           runMapScript(
-            `window.__jejakMap&&window.__jejakMap.flyTo(${latestSpot.latitude},${latestSpot.longitude},${INITIAL_SPOT_ZOOM});`
+            `window.__jejakMap&&window.__jejakMap.flyTo(${target.latitude},${target.longitude},${target.zoom});`
           );
         }
 
@@ -705,26 +769,15 @@ export default function MapScreen() {
   );
 
   useEffect(() => {
+    latestBridgeStateRef.current.clusters = serializedClusters;
     if (!isMapReady) return;
-    const serializedClusters = spotClusters.map((cluster) => {
-      const leadSpot = cluster.spots[0];
-      const author = getSpotAuthor(leadSpot);
-      return {
-        id: cluster.id,
-        placeName: leadSpot.place_name,
-        latitude: cluster.latitude,
-        longitude: cluster.longitude,
-        color: author?.avatar_color || COLORS.primary,
-        count: cluster.spots.length,
-      };
-    });
-
     runMapScript(
       `window.__jejakMap&&window.__jejakMap.setSpots(${JSON.stringify(serializedClusters)});`
     );
-  }, [isMapReady, spotClusters, runMapScript]);
+  }, [isMapReady, serializedClusters, runMapScript]);
 
   useEffect(() => {
+    latestBridgeStateRef.current.selectedKey = selectedClusterKey;
     if (!isMapReady) return;
     runMapScript(
       `window.__jejakMap&&window.__jejakMap.setSelectedSpot(${JSON.stringify(selectedClusterKey)});`
@@ -732,6 +785,7 @@ export default function MapScreen() {
   }, [isMapReady, selectedClusterKey, runMapScript]);
 
   useEffect(() => {
+    latestBridgeStateRef.current.userCoords = userCoords;
     if (!isMapReady || !userCoords) return;
     runMapScript(
       `window.__jejakMap&&window.__jejakMap.setUserLocation(${userCoords.latitude},${userCoords.longitude});`
@@ -837,6 +891,7 @@ export default function MapScreen() {
 
       if (message.type === 'MAP_READY') {
         setIsMapReady(true);
+        pushLatestStateToWebView(!hasInitialFlyRef.current);
         return;
       }
 
@@ -956,22 +1011,13 @@ export default function MapScreen() {
     );
   }
 
-  if (!leafletHtml) {
-    return (
-      <View style={[styles.container, styles.loadingContainer]}>
-        <ActivityIndicator size="large" color={COLORS.primary} />
-        <Text style={styles.loadingText}>Membuka peta tongkrongan...</Text>
-      </View>
-    );
-  }
-
   return (
     <View style={styles.container}>
       <WebView
         ref={webViewRef as unknown as Ref<never>}
         style={styles.map}
         originWhitelist={['*']}
-        source={{ html: leafletHtml }}
+        source={{ html: STATIC_LEAFLET_HTML }}
         applicationNameForUserAgent="Jejak/1.0"
         javaScriptEnabled
         domStorageEnabled
@@ -981,6 +1027,20 @@ export default function MapScreen() {
         overScrollMode="never"
         showsHorizontalScrollIndicator={false}
         showsVerticalScrollIndicator={false}
+        onLoadEnd={() => {
+          setIsMapReady(true);
+          pushLatestStateToWebView(!hasInitialFlyRef.current);
+        }}
+        onRenderProcessGone={() => {
+          setIsMapReady(false);
+          hasInitialFlyRef.current = false;
+          webViewRef.current?.reload();
+        }}
+        onContentProcessDidTerminate={() => {
+          setIsMapReady(false);
+          hasInitialFlyRef.current = false;
+          webViewRef.current?.reload();
+        }}
         onMessage={handleWebViewMessage}
         onError={() =>
           setMapNotice('Peta belum bisa dimuat. Periksa koneksi internetmu ya.')
