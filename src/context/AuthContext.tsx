@@ -13,6 +13,7 @@ import {
 import { Platform } from 'react-native';
 import { COLORS } from '@/constants/theme';
 import { useAlert } from '@/context/AlertContext';
+import { registerPushTokenForUser } from '@/lib/notifications';
 import { supabase } from '@/lib/supabase';
 
 export const MAX_USER_PARTIES = 3;
@@ -336,6 +337,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [isLoading, setIsLoading] = useState<boolean>(true);
 
   const loadedUserIdRef = useRef<string | null>(null);
+  const registeredPushUserIdRef = useRef<string | null>(null);
   const requestSeqRef = useRef<number>(0);
   const activePartyIdRef = useRef<string | null>(null);
   const currentMembershipIdRef = useRef<string | null>(null);
@@ -370,6 +372,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       loadedUserIdRef.current = targetUser.id;
       setProfile(nextProfile);
+
+      if (registeredPushUserIdRef.current !== targetUser.id) {
+        registeredPushUserIdRef.current = targetUser.id;
+        void registerPushTokenForUser(targetUser.id);
+      }
 
       if (partyData.status === 'ok') {
         const myMembership = partyData.members.find(
@@ -408,6 +415,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!nextSession?.user) {
         requestSeqRef.current += 1;
         loadedUserIdRef.current = null;
+        registeredPushUserIdRef.current = null;
         activePartyIdRef.current = null;
         currentMembershipIdRef.current = null;
         selfExitPartyIdRef.current = null;
@@ -676,6 +684,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signOut = useCallback(async () => {
     requestSeqRef.current += 1;
     loadedUserIdRef.current = null;
+    registeredPushUserIdRef.current = null;
     activePartyIdRef.current = null;
     currentMembershipIdRef.current = null;
     selfExitPartyIdRef.current = null;

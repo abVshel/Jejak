@@ -4,6 +4,12 @@
     "slug": "jejak-app",
     "version": "1.0.0",
     "orientation": "portrait",
+    "runtimeVersion": {
+      "policy": "appVersion"
+    },
+    "updates": {
+      "url": "https://u.expo.dev/f600a4ba-29f4-4346-b69b-7ba2668d8bc6"
+    },
     "icon": "./assets/images/icon.png",
     "scheme": "jejakapp",
     "userInterfaceStyle": "automatic",
@@ -65,6 +71,12 @@
           "photosPermission": "Jejak memerlukan izin galeri untuk menyimpan foto kenangan Polaroid.",
           "savePhotosPermission": "Jejak memerlukan izin untuk menyimpan kartu Polaroid ke galeri HP-mu.",
           "granularPermissions": ["photo"]
+        }
+      ],
+      [
+        "expo-notifications",
+        {
+          "color": "#E06D53"
         }
       ]
     ],

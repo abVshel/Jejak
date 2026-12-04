@@ -16,8 +16,9 @@ import {
 } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
+import * as Updates from 'expo-updates';
 import { useEffect } from 'react';
-import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Platform, StyleSheet, Text, View } from 'react-native';
 
 import { COLORS, FONTS } from '@/constants/theme';
 import { AlertProvider } from '@/context/AlertContext';
@@ -104,6 +105,28 @@ export default function RootLayout() {
     SpaceMono_400Regular,
     SpaceMono_700Bold,
   });
+
+  useEffect(() => {
+    if (__DEV__ || Platform.OS === 'web' || !Updates.isEnabled) {
+      return;
+    }
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        const update = await Updates.checkForUpdateAsync();
+        if (!cancelled && update.isAvailable) {
+          await Updates.fetchUpdateAsync();
+        }
+      } catch {
+        // Abaikan kegagalan pengecekan pembaruan OTA di latar belakang.
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const fontsReady = fontsLoaded || Boolean(fontError);
 

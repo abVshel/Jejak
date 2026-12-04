@@ -41,10 +41,22 @@ import {
   VIBE_STATUS_OPTIONS,
   type VibeStatusInput,
 } from '@/context/AuthContext';
+import { sendCalmPartyNotification } from '@/lib/notifications';
 import { extractSpotStoragePath } from '@/lib/spotStorage';
 import { supabase } from '@/lib/supabase';
+import { formatRelativeTime, useMinuteTick } from '@/lib/time';
 
 const DEFAULT_MAX_PARTY_MEMBERS = 5;
+const MAX_IN_APP_NOTIFICATIONS = 15;
+
+interface InAppPartyNotification {
+  id: string;
+  partyId: string;
+  type: 'spot' | 'comment';
+  message: string;
+  createdAt: string;
+  read: boolean;
+}
 
 function AvatarWithVibeBubble({
   avatarId,
@@ -138,6 +150,7 @@ export default function QuestLogScreen() {
   } = useAuth();
   const partyId = party?.id ?? null;
   const isLeader = Boolean(party && user && party.created_by === user.id);
+  const nowMs = useMinuteTick();
 
   const [spots, setSpots] = useState<SpotItem[]>([]);
   const [loadingSpots, setLoadingSpots] = useState(true);
@@ -157,6 +170,10 @@ export default function QuestLogScreen() {
   const [savingVibe, setSavingVibe] = useState(false);
   const [partySwitcherVisible, setPartySwitcherVisible] = useState(false);
   const [switchingPartyId, setSwitchingPartyId] = useState<string | null>(null);
+  const [allPartyNotifications, setAllPartyNotifications] = useState<
+    InAppPartyNotification[]
+  >([]);
+  const [bellModalVisible, setBellModalVisible] = useState(false);
 
   const [editingSpot, setEditingSpot] = useState<SpotItem | null>(null);
   const [editPlaceName, setEditPlaceName] = useState('');
@@ -165,9 +182,158 @@ export default function QuestLogScreen() {
   const [savingEdit, setSavingEdit] = useState(false);
 
   const inFlightReactionsRef = useRef<Set<string>>(new Set());
+  const spotsRef = useRef<SpotItem[]>(spots);
+  const partyMembersRef = useRef<PartyMember[]>(partyMembers);
   const editModalScale = useAnimatedValue(0.88);
   const vibeModalScale = useAnimatedValue(0.9);
   const switcherModalScale = useAnimatedValue(0.9);
+  const bellModalScale = useAnimatedValue(0.9);
+
+  useEffect(() => {
+    spotsRef.current = spots;
+  }, [spots]);
+
+  useEffect(() => {
+    partyMembersRef.current = partyMembers;
+  }, [partyMembers]);
+
+  useEffect(() => {
+    if (!bellModalVisible) return;
+    bellModalScale.setValue(0.9);
+    Animated.spring(bellModalScale, {
+      toValue: 1,
+      useNativeDriver: Platform.OS !== 'web',
+      speed: 24,
+      bounciness: 10,
+    }).start();
+  }, [bellModalVisible, bellModalScale]);
+
+  useEffect(() => {
+    if (!partyId || !user?.id) {
+      return;
+    }
+
+    const currentUserId = user.id;
+
+    const channel = supabase
+      .channel(`kabar-party-${partyId}-${currentUserId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'spots',
+          filter: `party_id=eq.${partyId}`,
+        },
+        (payload) => {
+          const newSpot = payload.new as {
+            id?: string;
+            user_id?: string;
+            place_name?: string;
+            created_at?: string;
+          } | null;
+
+          if (!newSpot?.id || newSpot.user_id === currentUserId) {
+            return;
+          }
+
+          const authorName =
+            partyMembersRef.current
+              .find((m) => m.user_id === newSpot.user_id)
+              ?.profile?.username?.trim() || 'Teman party';
+          const notifId = `spot-${newSpot.id}`;
+          const nextItem: InAppPartyNotification = {
+            id: notifId,
+            partyId,
+            type: 'spot',
+            message: `${authorName} menandai jejak baru di ${newSpot.place_name?.trim() || 'tempat baru'}.`,
+            createdAt: newSpot.created_at || new Date().toISOString(),
+            read: false,
+          };
+
+          setAllPartyNotifications((prev) => {
+            const currentList = [
+              nextItem,
+              ...prev.filter(
+                (item) => item.partyId === partyId && item.id !== notifId
+              ),
+            ].slice(0, MAX_IN_APP_NOTIFICATIONS);
+            const otherParties = prev.filter(
+              (item) => item.partyId !== partyId
+            );
+            return [...currentList, ...otherParties];
+          });
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'spot_comments',
+        },
+        (payload) => {
+          const newComment = payload.new as {
+            id?: string;
+            spot_id?: string;
+            user_id?: string;
+            content?: string;
+            created_at?: string;
+          } | null;
+
+          if (
+            !newComment?.id ||
+            !newComment.spot_id ||
+            newComment.user_id === currentUserId
+          ) {
+            return;
+          }
+
+          const targetSpot = spotsRef.current.find(
+            (s) => s.id === newComment.spot_id
+          );
+          if (
+            !targetSpot ||
+            targetSpot.party_id !== partyId ||
+            targetSpot.user_id !== currentUserId
+          ) {
+            return;
+          }
+
+          const commenterName =
+            partyMembersRef.current
+              .find((m) => m.user_id === newComment.user_id)
+              ?.profile?.username?.trim() || 'Teman party';
+          const notifId = `comment-${newComment.id}`;
+          const nextItem: InAppPartyNotification = {
+            id: notifId,
+            partyId,
+            type: 'comment',
+            message: `${commenterName} membalas di "${targetSpot.place_name}": "${newComment.content?.trim() ?? ''}"`,
+            createdAt: newComment.created_at || new Date().toISOString(),
+            read: false,
+          };
+
+          setAllPartyNotifications((prev) => {
+            const currentList = [
+              nextItem,
+              ...prev.filter(
+                (item) => item.partyId === partyId && item.id !== notifId
+              ),
+            ].slice(0, MAX_IN_APP_NOTIFICATIONS);
+            const otherParties = prev.filter(
+              (item) => item.partyId !== partyId
+            );
+            return [...currentList, ...otherParties];
+          });
+        }
+      )
+      .subscribe();
+
+    return () => {
+      void supabase.removeChannel(channel);
+    };
+  }, [partyId, user?.id]);
 
   useEffect(() => {
     if (!editingSpot) return;
@@ -400,6 +566,10 @@ export default function QuestLogScreen() {
       const trimmedContent = rawContent.trim().slice(0, 140);
       if (!trimmedContent) return false;
 
+      const targetSpot = spots.find((item) => item.id === spotId);
+      const targetSpotOwnerId = targetSpot?.user_id ?? null;
+      const targetSpotPlaceName = targetSpot?.place_name ?? 'jejak ini';
+
       const tempId = `temp-comment-${Date.now()}-${Math.random()}`;
       const optimisticComment: SpotComment = {
         id: tempId,
@@ -458,6 +628,21 @@ export default function QuestLogScreen() {
               : item
           )
         );
+
+        if (
+          party?.id &&
+          targetSpotOwnerId &&
+          targetSpotOwnerId !== user.id
+        ) {
+          const commenterName = profile?.username?.trim() || 'Teman party';
+          void sendCalmPartyNotification({
+            partyId: party.id,
+            title: party.name || 'Jejak',
+            body: `${commenterName} membalas catatan di ${targetSpotPlaceName}`,
+            targetUserId: targetSpotOwnerId,
+          });
+        }
+
         return true;
       } catch {
         setSpots((prev) =>
@@ -482,7 +667,7 @@ export default function QuestLogScreen() {
         return false;
       }
     },
-    [user, profile, showAlert]
+    [user, profile, party, spots, showAlert]
   );
 
   const executeDeleteComment = useCallback(
@@ -1027,6 +1212,34 @@ export default function QuestLogScreen() {
     [switchingPartyId, partyId, switchActiveParty]
   );
 
+  const partyNotifications = useMemo(
+    () =>
+      partyId
+        ? allPartyNotifications.filter((item) => item.partyId === partyId)
+        : [],
+    [allPartyNotifications, partyId]
+  );
+
+  const unreadNotificationsCount = useMemo(
+    () => partyNotifications.filter((item) => !item.read).length,
+    [partyNotifications]
+  );
+
+  const handleOpenBellModal = useCallback(() => {
+    void Haptics.selectionAsync().catch(() => {});
+    setBellModalVisible(true);
+  }, []);
+
+  const handleMarkAllNotificationsRead = useCallback(() => {
+    if (!partyId) return;
+    void Haptics.selectionAsync().catch(() => {});
+    setAllPartyNotifications((prev) =>
+      prev.map((item) =>
+        item.partyId === partyId && !item.read ? { ...item, read: true } : item
+      )
+    );
+  }, [partyId]);
+
   const handleAddOrJoinAnotherParty = useCallback(() => {
     void Haptics.selectionAsync().catch(() => {});
     setPartySwitcherVisible(false);
@@ -1093,6 +1306,30 @@ export default function QuestLogScreen() {
           </Pressable>
 
           <View style={styles.headerActionGroup}>
+            <Pressable
+              onPress={handleOpenBellModal}
+              accessibilityRole="button"
+              accessibilityLabel="Buka kabar party"
+              style={({ pressed }) => [
+                styles.bellPillButton,
+                bellModalVisible && styles.headerPillButtonActive,
+                pressed && styles.pressedFade,
+              ]}
+            >
+              <SymbolView
+                name={{
+                  ios: 'bell.fill',
+                  android: 'notifications',
+                  web: 'notifications',
+                }}
+                size={14}
+                tintColor={COLORS.ink}
+              />
+              {unreadNotificationsCount > 0 ? (
+                <View pointerEvents="none" style={styles.bellUnreadDot} />
+              ) : null}
+            </Pressable>
+
             <Pressable
               onPress={handleToggleMembers}
               accessibilityRole="button"
@@ -1442,12 +1679,14 @@ export default function QuestLogScreen() {
       >
         <FlatList
           data={filteredSpots}
+          extraData={nowMs}
           keyExtractor={(item) => item.id}
           renderItem={({ item }) => (
             <SpotPostCard
               spot={item}
               currentUserId={user?.id ?? ''}
               isPartyLeader={isLeader}
+              nowMs={nowMs}
               onToggleReaction={(spotId, emoji) =>
                 void handleToggleReaction(spotId, emoji)
               }
@@ -1781,6 +2020,115 @@ export default function QuestLogScreen() {
           </Animated.View>
         </View>
       </Modal>
+
+      <Modal
+        visible={bellModalVisible}
+        transparent
+        animationType="fade"
+        statusBarTranslucent
+        onRequestClose={() => setBellModalVisible(false)}
+      >
+        <View style={styles.editModalBackdrop}>
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => setBellModalVisible(false)}
+          />
+          <Animated.View
+            style={[
+              styles.editModalWrapper,
+              { transform: [{ scale: bellModalScale }] },
+            ]}
+          >
+            <View pointerEvents="none" style={styles.editModalShadow} />
+            <View style={styles.editModalCard}>
+              <View style={styles.modalHeaderRow}>
+                <View style={styles.modalTitleGroup}>
+                  <Text style={styles.editModalTitle}>KABAR PARTY</Text>
+                  {unreadNotificationsCount > 0 ? (
+                    <View style={styles.bellModalCountPill}>
+                      <Text style={styles.vibeDurationText}>
+                        {unreadNotificationsCount} BARU
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+
+                <Pressable
+                  onPress={() => setBellModalVisible(false)}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel="Tutup kabar party"
+                  style={({ pressed }) => [
+                    styles.modalCloseButton,
+                    pressed && styles.pressedFade,
+                  ]}
+                >
+                  <Text style={styles.modalCloseText}>✕</Text>
+                </Pressable>
+              </View>
+
+              {partyNotifications.length === 0 ? (
+                <View style={styles.bellEmptyBox}>
+                  <Text style={styles.bellEmptyText}>
+                    Belum ada kabar terbaru di party ini. Saat teman menandai
+                    spot atau membalas catatanmu, kabarnya akan muncul tenang di
+                    sini.
+                  </Text>
+                </View>
+              ) : (
+                <ScrollView
+                  style={styles.bellListScroll}
+                  contentContainerStyle={styles.bellListContent}
+                  showsVerticalScrollIndicator={false}
+                >
+                  {partyNotifications.map((item) => (
+                    <View
+                      key={item.id}
+                      style={[
+                        styles.bellItemRow,
+                        !item.read && styles.bellItemRowUnread,
+                      ]}
+                    >
+                      <Text style={styles.bellItemIcon}>
+                        {item.type === 'spot' ? '📸' : '💬'}
+                      </Text>
+                      <View style={styles.bellItemMeta}>
+                        <Text style={styles.bellItemMessage}>
+                          {item.message}
+                        </Text>
+                        <Text style={styles.bellItemTime}>
+                          {formatRelativeTime(item.createdAt, nowMs)}
+                        </Text>
+                      </View>
+                      {!item.read ? (
+                        <View style={styles.bellItemUnreadDot} />
+                      ) : null}
+                    </View>
+                  ))}
+                </ScrollView>
+              )}
+
+              <View style={styles.editModalActions}>
+                <RetroButton
+                  title="TANDAI DIBACA"
+                  onPress={handleMarkAllNotificationsRead}
+                  disabled={unreadNotificationsCount === 0}
+                  size="sm"
+                  variant="gold"
+                  style={styles.editModalButton}
+                />
+                <RetroButton
+                  title="TUTUP"
+                  onPress={() => setBellModalVisible(false)}
+                  size="sm"
+                  variant="muted"
+                  style={styles.editModalButton}
+                />
+              </View>
+            </View>
+          </Animated.View>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -1833,7 +2181,7 @@ const styles = StyleSheet.create({
   partyTitle: {
     flexShrink: 1,
     fontFamily: FONTS.pixelBold,
-    fontSize: 18,
+    fontSize: 16,
     color: COLORS.ink,
     includeFontPadding: false,
   },
@@ -1862,17 +2210,39 @@ const styles = StyleSheet.create({
   headerActionGroup: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 5,
+  },
+  bellPillButton: {
+    position: 'relative',
+    backgroundColor: COLORS.surface,
+    borderWidth: 2,
+    borderColor: COLORS.ink,
+    borderRadius: 10,
+    paddingHorizontal: 7,
+    paddingVertical: 6,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  bellUnreadDot: {
+    position: 'absolute',
+    top: -3,
+    right: -3,
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    backgroundColor: COLORS.danger,
+    borderWidth: 1.5,
+    borderColor: COLORS.surface,
   },
   headerPillButton: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 5,
+    gap: 4,
     backgroundColor: COLORS.surfaceMuted,
     borderWidth: 2,
     borderColor: COLORS.ink,
     borderRadius: 10,
-    paddingHorizontal: 9,
+    paddingHorizontal: 8,
     paddingVertical: 6,
   },
   headerPillButtonActive: {
@@ -1888,7 +2258,7 @@ const styles = StyleSheet.create({
     borderWidth: 2,
     borderColor: COLORS.ink,
     borderRadius: 10,
-    paddingHorizontal: 8,
+    paddingHorizontal: 7,
     paddingVertical: 6,
     alignItems: 'center',
     justifyContent: 'center',
@@ -2357,5 +2727,75 @@ const styles = StyleSheet.create({
     lineHeight: 16,
     color: COLORS.inkMuted,
     textAlign: 'center',
+  },
+  bellModalCountPill: {
+    backgroundColor: COLORS.danger,
+    borderWidth: 1.5,
+    borderColor: COLORS.ink,
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  bellEmptyBox: {
+    backgroundColor: COLORS.surface,
+    borderWidth: 2,
+    borderColor: COLORS.ink,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 16,
+  },
+  bellEmptyText: {
+    fontFamily: FONTS.mono,
+    fontSize: 12,
+    lineHeight: 18,
+    color: COLORS.inkMuted,
+    textAlign: 'center',
+  },
+  bellListScroll: {
+    maxHeight: 280,
+  },
+  bellListContent: {
+    gap: 8,
+  },
+  bellItemRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 9,
+    backgroundColor: COLORS.surface,
+    borderWidth: 2,
+    borderColor: COLORS.ink,
+    borderRadius: 11,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+  },
+  bellItemRowUnread: {
+    backgroundColor: '#FAF0C8',
+  },
+  bellItemIcon: {
+    fontSize: 15,
+    marginTop: 1,
+  },
+  bellItemMeta: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  bellItemMessage: {
+    fontFamily: FONTS.mono,
+    fontSize: 12,
+    lineHeight: 17,
+    color: COLORS.ink,
+  },
+  bellItemTime: {
+    fontFamily: FONTS.mono,
+    fontSize: 10,
+    color: COLORS.inkMuted,
+  },
+  bellItemUnreadDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: COLORS.danger,
+    marginTop: 5,
   },
 });

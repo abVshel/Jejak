@@ -40,6 +40,7 @@ import { COLORS, FONTS } from '@/constants/theme';
 import { useAlert } from '@/context/AlertContext';
 import { useAuth } from '@/context/AuthContext';
 import { supabase } from '@/lib/supabase';
+import { formatRelativeTime, useMinuteTick } from '@/lib/time';
 
 interface MapSpotProfile {
   username: string | null;
@@ -158,38 +159,6 @@ function getSpotAuthor(spot: MapSpotItem): MapSpotProfile | null {
   return Array.isArray(spot.profiles)
     ? (spot.profiles[0] ?? null)
     : spot.profiles;
-}
-
-function formatRelativeTime(isoDate: string): string {
-  const timestamp = new Date(isoDate).getTime();
-  if (Number.isNaN(timestamp)) {
-    return 'Baru saja';
-  }
-
-  const diffSeconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
-  if (diffSeconds < 60) {
-    return 'Baru saja';
-  }
-
-  const diffMinutes = Math.floor(diffSeconds / 60);
-  if (diffMinutes < 60) {
-    return `${diffMinutes} mnt lalu`;
-  }
-
-  const diffHours = Math.floor(diffMinutes / 60);
-  if (diffHours < 24) {
-    return `${diffHours} jam lalu`;
-  }
-
-  const diffDays = Math.floor(diffHours / 24);
-  if (diffDays < 7) {
-    return `${diffDays} hr lalu`;
-  }
-
-  return new Date(isoDate).toLocaleDateString('id-ID', {
-    day: 'numeric',
-    month: 'short',
-  });
 }
 
 function buildLeafletMapHtml(config: InitialMapConfig): string {
@@ -587,6 +556,7 @@ export default function MapScreen() {
   const { showAlert } = useAlert();
   const { party } = useAuth();
   const partyId = party?.id ?? null;
+  const nowMs = useMinuteTick();
 
   const webViewRef = useRef<LeafletWebViewHandle | null>(null);
   const carouselRef = useRef<FlatList<MapSpotItem> | null>(null);
@@ -1203,6 +1173,7 @@ export default function MapScreen() {
                 key={selectedCluster.id}
                 ref={carouselRef}
                 data={clusterSpots}
+                extraData={nowMs}
                 keyExtractor={(item) => item.id}
                 horizontal
                 pagingEnabled
@@ -1267,7 +1238,7 @@ export default function MapScreen() {
                               numberOfLines={1}
                             >
                               {slideAuthorName} •{' '}
-                              {formatRelativeTime(item.created_at)}
+                              {formatRelativeTime(item.created_at, nowMs)}
                             </Text>
                           </View>
                         </View>

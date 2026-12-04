@@ -33,6 +33,7 @@ import { RetroCard } from '@/components/RetroCard';
 import { getSpotCategoryMeta } from '@/constants/spotCategories';
 import { COLORS, FONTS } from '@/constants/theme';
 import { useAlert } from '@/context/AlertContext';
+import { formatRelativeTime } from '@/lib/time';
 
 export const REACTION_EMOJIS = ['🪙', '🔥', '🤤'] as const;
 export type ReactionEmoji = (typeof REACTION_EMOJIS)[number];
@@ -101,6 +102,7 @@ export interface SpotPostCardProps {
   spot: SpotItem;
   currentUserId: string;
   isPartyLeader?: boolean;
+  nowMs?: number;
   onToggleReaction: (spotId: string, emoji: string) => void;
   onAddComment: (spotId: string, content: string) => Promise<boolean>;
   onDeleteComment: (spotId: string, comment: SpotComment) => void;
@@ -134,38 +136,6 @@ function extractFirstEmoji(input: string): string | null {
     const match = trimmed.match(fallbackRegex);
     return match ? match[0] : null;
   }
-}
-
-function formatRelativeTime(isoDate: string): string {
-  const timestamp = new Date(isoDate).getTime();
-  if (Number.isNaN(timestamp)) {
-    return 'Baru saja';
-  }
-
-  const diffSeconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
-  if (diffSeconds < 60) {
-    return 'Baru saja';
-  }
-
-  const diffMinutes = Math.floor(diffSeconds / 60);
-  if (diffMinutes < 60) {
-    return `${diffMinutes} mnt lalu`;
-  }
-
-  const diffHours = Math.floor(diffMinutes / 60);
-  if (diffHours < 24) {
-    return `${diffHours} jam lalu`;
-  }
-
-  const diffDays = Math.floor(diffHours / 24);
-  if (diffDays < 7) {
-    return `${diffDays} hr lalu`;
-  }
-
-  return new Date(isoDate).toLocaleDateString('id-ID', {
-    day: 'numeric',
-    month: 'short',
-  });
 }
 
 function formatPolaroidDate(isoDate: string): string {
@@ -248,6 +218,7 @@ export function SpotPostCard({
   spot,
   currentUserId,
   isPartyLeader = false,
+  nowMs,
   onToggleReaction,
   onAddComment,
   onDeleteComment,
@@ -281,7 +252,7 @@ export function SpotPostCard({
   const avatarColor = author?.avatar_color || COLORS.primary;
   const isOwner = spot.user_id === currentUserId;
   const reactions = spot.spot_reactions ?? [];
-  const relativeTime = formatRelativeTime(spot.created_at);
+  const relativeTime = formatRelativeTime(spot.created_at, nowMs);
   const polaroidDate = formatPolaroidDate(spot.created_at);
   const trimmedCaption = spot.caption?.trim() ?? '';
   const categoryMeta = getSpotCategoryMeta(spot.category);
@@ -745,7 +716,7 @@ export function SpotPostCard({
                       {commentAuthorName}
                     </Text>
                     <Text style={styles.commentTimeText}>
-                      {formatRelativeTime(comment.created_at)}
+                      {formatRelativeTime(comment.created_at, nowMs)}
                     </Text>
                   </View>
                   <Text style={styles.commentText}>{comment.content}</Text>

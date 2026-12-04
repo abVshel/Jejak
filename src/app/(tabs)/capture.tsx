@@ -45,6 +45,7 @@ import {
 import { COLORS, FONTS, RETRO_SHADOW_OFFSET } from '@/constants/theme';
 import { useAlert } from '@/context/AlertContext';
 import { useAuth } from '@/context/AuthContext';
+import { sendCalmPartyNotification } from '@/lib/notifications';
 import {
   fetchGlobalSpotCount,
   GLOBAL_SPOT_LIMIT_THRESHOLD,
@@ -292,7 +293,7 @@ async function fetchLocationSnapshot(
 export default function CaptureScreen() {
   const router = useRouter();
   const { showAlert } = useAlert();
-  const { user, party } = useAuth();
+  const { user, profile, party } = useAuth();
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
 
   const cameraRef = useRef<CameraView | null>(null);
@@ -876,6 +877,14 @@ export default function CaptureScreen() {
       void Haptics.notificationAsync(
         Haptics.NotificationFeedbackType.Success
       ).catch(() => {});
+
+      const uploaderName = profile?.username?.trim() || 'Teman party';
+      void sendCalmPartyNotification({
+        partyId: party.id,
+        title: party.name,
+        body: `${uploaderName} menandai jejak baru di ${trimmedPlace}`,
+        excludeUserId: user.id,
+      });
 
       setCapturedPhoto(null);
       setSelectedFilter('asli');
