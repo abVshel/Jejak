@@ -1,0 +1,1517 @@
+import * as Haptics from 'expo-haptics';
+import { useFocusEffect } from 'expo-router';
+import { SymbolView } from 'expo-symbols';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  Animated,
+  FlatList,
+  KeyboardAvoidingView,
+  Modal,
+  Platform,
+  Pressable,
+  RefreshControl,
+  ScrollView,
+  Share,
+  StyleSheet,
+  Text,
+  TextInput,
+  useAnimatedValue,
+  View,
+} from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+
+import { RetroAvatar } from '@/components/RetroAvatar';
+import { RetroButton } from '@/components/RetroButton';
+import { RetroCard } from '@/components/RetroCard';
+import {
+  SpotPostCard,
+  type ReactionEmoji,
+  type SpotItem,
+} from '@/components/SpotPostCard';
+import { COLORS, FONTS } from '@/constants/theme';
+import { useAlert } from '@/context/AlertContext';
+import { AVATAR_COLORS, type PartyMember, useAuth } from '@/context/AuthContext';
+import { supabase } from '@/lib/supabase';
+
+const TOTAL_SLOTS = 5;
+
+function extractStoragePath(photoUrl: string): string | null {
+  const marker = '/spot-photos/';
+  const index = photoUrl.indexOf(marker);
+  if (index === -1) return null;
+
+  const rawPath = photoUrl.slice(index + marker.length).split('?')[0];
+  if (!rawPath) return null;
+
+  try {
+    return decodeURIComponent(rawPath);
+  } catch {
+    return rawPath;
+  }
+}
+
+function SpotSeparator() {
+  return <View style={styles.itemSeparator} />;
+}
+
+async function fetchSpotsForParty(partyId: string): Promise<{
+  data: SpotItem[];
+  hasError: boolean;
+}> {
+  const { data, error } = await supabase
+    .from('spots')
+    .select(
+      'id, party_id, user_id, place_name, caption, photo_url, latitude, longitude, area_name, created_at, profiles(username, avatar_color, avatar_url), spot_reactions(id, user_id, emoji)'
+    )
+    .eq('party_id', partyId)
+    .order('created_at', { ascending: false });
+
+  if (error || !data) {
+    return { data: [], hasError: Boolean(error) };
+  }
+
+  return { data: data as SpotItem[], hasError: false };
+}
+
+export default function QuestLogScreen() {
+  const { showAlert } = useAlert();
+  const {
+    user,
+    party,
+    partyMembers,
+    refreshParty,
+    beginSelfPartyExit,
+    clearSelfPartyExit,
+    signOut,
+  } = useAuth();
+  const partyId = party?.id ?? null;
+  const isLeader = Boolean(party && user && party.created_by === user.id);
+
+  const [spots, setSpots] = useState<SpotItem[]>([]);
+  const [loadingSpots, setLoadingSpots] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [feedError, setFeedError] = useState<string | null>(null);
+  const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
+  const [showMembers, setShowMembers] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+  const [deletingSpotId, setDeletingSpotId] = useState<string | null>(null);
+  const [kickingUserId, setKickingUserId] = useState<string | null>(null);
+  const [partyActionLoading, setPartyActionLoading] = useState(false);
+
+  const [editingSpot, setEditingSpot] = useState<SpotItem | null>(null);
+  const [editPlaceName, setEditPlaceName] = useState('');
+  const [editCaption, setEditCaption] = useState('');
+  const [editError, setEditError] = useState<string | null>(null);
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  const inFlightReactionsRef = useRef<Set<string>>(new Set());
+  const editModalScale = useAnimatedValue(0.88);
+
+  useEffect(() => {
+    if (!editingSpot) return;
+    editModalScale.setValue(0.88);
+    Animated.spring(editModalScale, {
+      toValue: 1,
+      useNativeDriver: Platform.OS !== 'web',
+      speed: 24,
+      bounciness: 11,
+    }).start();
+  }, [editingSpot, editModalScale]);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (!partyId) return;
+      let cancelled = false;
+
+      void Promise.all([fetchSpotsForParty(partyId), refreshParty()]).then(
+        ([result, stillInParty]) => {
+          if (cancelled || !stillInParty) return;
+          if (result.hasError) {
+            setFeedError('Gagal memuat linimasa. Tarik ke bawah untuk coba lagi.');
+          } else {
+            setFeedError(null);
+            setSpots(result.data);
+          }
+          setLoadingSpots(false);
+        }
+      );
+
+      return () => {
+        cancelled = true;
+      };
+    }, [partyId, refreshParty])
+  );
+
+  const handleRefresh = useCallback(async () => {
+    if (!partyId) return;
+    setRefreshing(true);
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    try {
+      const [spotsResult, stillInParty] = await Promise.all([
+        fetchSpotsForParty(partyId),
+        refreshParty(),
+      ]);
+
+      if (!stillInParty) return;
+
+      if (spotsResult.hasError) {
+        setFeedError('Gagal memperbarui linimasa. Coba lagi sebentar ya.');
+      } else {
+        setFeedError(null);
+        setSpots(spotsResult.data);
+      }
+    } finally {
+      setRefreshing(false);
+    }
+  }, [partyId, refreshParty]);
+
+  const handleShareInvite = async () => {
+    if (!party) return;
+    void Haptics.selectionAsync().catch(() => {});
+    try {
+      await Share.share({
+        message: `Yuk gabung ke party "${party.name}" di Jejak pakai kode undangan: ${party.invite_code}`,
+      });
+    } catch {
+      // User dismissed share sheet
+    }
+  };
+
+  const handleToggleMembers = () => {
+    void Haptics.selectionAsync().catch(() => {});
+    setShowMembers((prev) => !prev);
+  };
+
+  const handleSelectFilter = (memberUserId: string | null) => {
+    if (selectedMemberId === memberUserId) return;
+    void Haptics.selectionAsync().catch(() => {});
+    setSelectedMemberId(memberUserId);
+  };
+
+  const handleSignOut = async () => {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      await signOut();
+    } finally {
+      setSigningOut(false);
+    }
+  };
+
+  const handleToggleReaction = useCallback(
+    async (spotId: string, emoji: ReactionEmoji) => {
+      if (!user) return;
+
+      const lockKey = `${spotId}:${emoji}`;
+      if (inFlightReactionsRef.current.has(lockKey)) {
+        return;
+      }
+      inFlightReactionsRef.current.add(lockKey);
+
+      const targetSpot = spots.find((item) => item.id === spotId);
+      const currentReactions = targetSpot?.spot_reactions ?? [];
+      const alreadyReacted = currentReactions.some(
+        (r) => r.user_id === user.id && r.emoji === emoji
+      );
+      const tempId = `temp-${Date.now()}-${Math.random()}`;
+
+      setSpots((prev) =>
+        prev.map((item) => {
+          if (item.id !== spotId) return item;
+          const existing = item.spot_reactions ?? [];
+          if (alreadyReacted) {
+            return {
+              ...item,
+              spot_reactions: existing.filter(
+                (r) => !(r.user_id === user.id && r.emoji === emoji)
+              ),
+            };
+          }
+          return {
+            ...item,
+            spot_reactions: [
+              ...existing,
+              { id: tempId, user_id: user.id, emoji },
+            ],
+          };
+        })
+      );
+
+      try {
+        if (alreadyReacted) {
+          const { error } = await supabase
+            .from('spot_reactions')
+            .delete()
+            .eq('spot_id', spotId)
+            .eq('user_id', user.id)
+            .eq('emoji', emoji);
+
+          if (error) {
+            throw error;
+          }
+        } else {
+          const { data, error } = await supabase
+            .from('spot_reactions')
+            .insert({
+              spot_id: spotId,
+              user_id: user.id,
+              emoji,
+            })
+            .select('id, user_id, emoji')
+            .single();
+
+          if (error) {
+            throw error;
+          }
+
+          if (data) {
+            setSpots((prev) =>
+              prev.map((item) => {
+                if (item.id !== spotId) return item;
+                return {
+                  ...item,
+                  spot_reactions: (item.spot_reactions ?? []).map((r) =>
+                    r.id === tempId ? data : r
+                  ),
+                };
+              })
+            );
+          }
+        }
+      } catch {
+        setSpots((prev) =>
+          prev.map((item) => {
+            if (item.id !== spotId) return item;
+            const existing = item.spot_reactions ?? [];
+            if (alreadyReacted) {
+              return {
+                ...item,
+                spot_reactions: [
+                  ...existing,
+                  { id: `restore-${Date.now()}`, user_id: user.id, emoji },
+                ],
+              };
+            }
+            return {
+              ...item,
+              spot_reactions: existing.filter((r) => r.id !== tempId),
+            };
+          })
+        );
+        void Haptics.notificationAsync(
+          Haptics.NotificationFeedbackType.Error
+        ).catch(() => {});
+      } finally {
+        inFlightReactionsRef.current.delete(lockKey);
+      }
+    },
+    [spots, user]
+  );
+
+  const executeDeleteSpot = useCallback(
+    async (spot: SpotItem) => {
+      if (!user || deletingSpotId) return;
+      setDeletingSpotId(spot.id);
+
+      try {
+        const { error: deleteError } = await supabase
+          .from('spots')
+          .delete()
+          .eq('id', spot.id)
+          .eq('user_id', user.id);
+
+        if (deleteError) {
+          void Haptics.notificationAsync(
+            Haptics.NotificationFeedbackType.Error
+          ).catch(() => {});
+          showAlert({
+            title: 'Gagal Menghapus',
+            message: 'Coba lagi beberapa saat ya.',
+          });
+          return;
+        }
+
+        const storagePath = extractStoragePath(spot.photo_url);
+        if (storagePath) {
+          await supabase.storage.from('spot-photos').remove([storagePath]);
+        }
+
+        setSpots((prev) => prev.filter((item) => item.id !== spot.id));
+        void Haptics.notificationAsync(
+          Haptics.NotificationFeedbackType.Success
+        ).catch(() => {});
+      } catch {
+        void Haptics.notificationAsync(
+          Haptics.NotificationFeedbackType.Error
+        ).catch(() => {});
+        showAlert({
+          title: 'Koneksi Terganggu',
+          message: 'Tidak bisa menghapus postingan saat ini.',
+        });
+      } finally {
+        setDeletingSpotId(null);
+      }
+    },
+    [deletingSpotId, user, showAlert]
+  );
+
+  const handleRequestDeleteSpot = useCallback(
+    (spot: SpotItem) => {
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(
+        () => {}
+      );
+      showAlert({
+        title: 'Hapus Jejak?',
+        message: `Foto dan catatan di "${spot.place_name}" akan dihapus permanen.`,
+        buttons: [
+          { text: 'Batal', style: 'cancel' },
+          {
+            text: 'Hapus',
+            style: 'destructive',
+            onPress: () => {
+              void executeDeleteSpot(spot);
+            },
+          },
+        ],
+      });
+    },
+    [executeDeleteSpot, showAlert]
+  );
+
+  const executeKickMember = useCallback(
+    async (member: PartyMember) => {
+      if (!party || !user || !isLeader || member.user_id === user.id) return;
+      if (kickingUserId || partyActionLoading) return;
+
+      setKickingUserId(member.user_id);
+      try {
+        const { error } = await supabase
+          .from('party_members')
+          .delete()
+          .eq('party_id', party.id)
+          .eq('user_id', member.user_id);
+
+        if (error) {
+          void Haptics.notificationAsync(
+            Haptics.NotificationFeedbackType.Error
+          ).catch(() => {});
+          showAlert({
+            title: 'Gagal Mengeluarkan Anggota',
+            message: 'Coba beberapa saat lagi ya.',
+          });
+          return;
+        }
+
+        setSelectedMemberId((prev) =>
+          prev === member.user_id ? null : prev
+        );
+        await refreshParty();
+        void Haptics.notificationAsync(
+          Haptics.NotificationFeedbackType.Success
+        ).catch(() => {});
+      } catch {
+        void Haptics.notificationAsync(
+          Haptics.NotificationFeedbackType.Error
+        ).catch(() => {});
+        showAlert({
+          title: 'Koneksi Terganggu',
+          message: 'Tidak bisa mengeluarkan anggota saat ini.',
+        });
+      } finally {
+        setKickingUserId(null);
+      }
+    },
+    [
+      party,
+      user,
+      isLeader,
+      kickingUserId,
+      partyActionLoading,
+      refreshParty,
+      showAlert,
+    ]
+  );
+
+  const handleRequestKickMember = useCallback(
+    (member: PartyMember) => {
+      if (!isLeader || member.user_id === user?.id) return;
+      const memberName = member.profile?.username?.trim() || 'Penjelajah';
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(
+        () => {}
+      );
+      showAlert({
+        title: 'Keluarkan Anggota?',
+        message: `Yakin ingin mengeluarkan ${memberName} dari party ini?`,
+        buttons: [
+          { text: 'Batal', style: 'cancel' },
+          {
+            text: 'Keluarkan',
+            style: 'destructive',
+            onPress: () => {
+              void executeKickMember(member);
+            },
+          },
+        ],
+      });
+    },
+    [isLeader, user?.id, executeKickMember, showAlert]
+  );
+
+  const handleDisbandParty = useCallback(async () => {
+    if (!party || !user || !isLeader || partyActionLoading) return;
+    setPartyActionLoading(true);
+
+    try {
+      try {
+        const pathSet = new Set<string>();
+        const { data: files } = await supabase.storage
+          .from('spot-photos')
+          .list(party.id, { limit: 1000 });
+
+        if (files && files.length > 0) {
+          for (const f of files) {
+            if (f.name && f.id !== null) {
+              pathSet.add(`${party.id}/${f.name}`);
+            }
+          }
+        }
+
+        for (const spot of spots) {
+          const extracted = extractStoragePath(spot.photo_url);
+          if (extracted) {
+            pathSet.add(extracted);
+          }
+        }
+
+        if (pathSet.size > 0) {
+          const paths = Array.from(pathSet);
+          await supabase.storage.from('spot-photos').remove(paths);
+        }
+      } catch {
+        // Cleanup storage best-effort sebelum menghapus party.
+      }
+
+      beginSelfPartyExit(party.id);
+      const { error } = await supabase
+        .from('parties')
+        .delete()
+        .eq('id', party.id);
+
+      if (error) {
+        clearSelfPartyExit(party.id);
+        void Haptics.notificationAsync(
+          Haptics.NotificationFeedbackType.Error
+        ).catch(() => {});
+        showAlert({
+          title: 'Gagal Membubarkan Party',
+          message: 'Coba beberapa saat lagi ya.',
+        });
+        return;
+      }
+
+      void Haptics.notificationAsync(
+        Haptics.NotificationFeedbackType.Success
+      ).catch(() => {});
+      await refreshParty({ silentExitAlert: true });
+    } catch {
+      clearSelfPartyExit(party.id);
+      void Haptics.notificationAsync(
+        Haptics.NotificationFeedbackType.Error
+      ).catch(() => {});
+      showAlert({
+        title: 'Koneksi Terganggu',
+        message: 'Tidak bisa membubarkan party saat ini.',
+      });
+    } finally {
+      setPartyActionLoading(false);
+    }
+  }, [
+    party,
+    user,
+    isLeader,
+    partyActionLoading,
+    spots,
+    beginSelfPartyExit,
+    clearSelfPartyExit,
+    refreshParty,
+    showAlert,
+  ]);
+
+  const handleRequestDisbandParty = useCallback(() => {
+    if (!party || !isLeader || partyActionLoading) return;
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(
+      () => {}
+    );
+    showAlert({
+      title: 'Bubarkan Party?',
+      message: `Seluruh foto dan catatan di "${party.name}" akan dihapus permanen untuk semua anggota.`,
+      buttons: [
+        { text: 'Batal', style: 'cancel' },
+        {
+          text: 'Bubarkan',
+          style: 'destructive',
+          onPress: () => {
+            void handleDisbandParty();
+          },
+        },
+      ],
+    });
+  }, [party, isLeader, partyActionLoading, handleDisbandParty, showAlert]);
+
+  const executeLeaveParty = useCallback(async () => {
+    if (!party || !user || isLeader || partyActionLoading) return;
+    setPartyActionLoading(true);
+
+    try {
+      beginSelfPartyExit(party.id);
+      const { error } = await supabase
+        .from('party_members')
+        .delete()
+        .eq('party_id', party.id)
+        .eq('user_id', user.id);
+
+      if (error) {
+        clearSelfPartyExit(party.id);
+        void Haptics.notificationAsync(
+          Haptics.NotificationFeedbackType.Error
+        ).catch(() => {});
+        showAlert({
+          title: 'Gagal Keluar Party',
+          message: 'Coba beberapa saat lagi ya.',
+        });
+        return;
+      }
+
+      void Haptics.notificationAsync(
+        Haptics.NotificationFeedbackType.Success
+      ).catch(() => {});
+      await refreshParty({ silentExitAlert: true });
+    } catch {
+      clearSelfPartyExit(party.id);
+      void Haptics.notificationAsync(
+        Haptics.NotificationFeedbackType.Error
+      ).catch(() => {});
+      showAlert({
+        title: 'Koneksi Terganggu',
+        message: 'Tidak bisa keluar dari party saat ini.',
+      });
+    } finally {
+      setPartyActionLoading(false);
+    }
+  }, [
+    party,
+    user,
+    isLeader,
+    partyActionLoading,
+    beginSelfPartyExit,
+    clearSelfPartyExit,
+    refreshParty,
+    showAlert,
+  ]);
+
+  const handleRequestLeaveParty = useCallback(() => {
+    if (!party || isLeader || partyActionLoading) return;
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(
+      () => {}
+    );
+    showAlert({
+      title: 'Keluar dari Party?',
+      message: `Kamu akan keluar dari "${party.name}" dan perlu kode undangan lagi untuk bergabung.`,
+      buttons: [
+        { text: 'Batal', style: 'cancel' },
+        {
+          text: 'Keluar',
+          style: 'destructive',
+          onPress: () => {
+            void executeLeaveParty();
+          },
+        },
+      ],
+    });
+  }, [party, isLeader, partyActionLoading, executeLeaveParty, showAlert]);
+
+  const handleOpenEditModal = useCallback((spot: SpotItem) => {
+    void Haptics.selectionAsync().catch(() => {});
+    setEditingSpot(spot);
+    setEditPlaceName(spot.place_name);
+    setEditCaption(spot.caption ?? '');
+    setEditError(null);
+  }, []);
+
+  const handleCloseEditModal = useCallback(() => {
+    if (savingEdit) return;
+    void Haptics.selectionAsync().catch(() => {});
+    setEditingSpot(null);
+    setEditError(null);
+  }, [savingEdit]);
+
+  const handleSaveSpotEdit = useCallback(async () => {
+    if (!editingSpot || !user || savingEdit) return;
+
+    const trimmedPlace = editPlaceName.trim();
+    const trimmedCaption = editCaption.trim();
+    setEditError(null);
+
+    if (!trimmedPlace) {
+      setEditError('Nama tempat tidak boleh kosong ya.');
+      void Haptics.notificationAsync(
+        Haptics.NotificationFeedbackType.Error
+      ).catch(() => {});
+      return;
+    }
+
+    setSavingEdit(true);
+    try {
+      const nextCaption = trimmedCaption.length > 0 ? trimmedCaption : null;
+      const { error } = await supabase
+        .from('spots')
+        .update({
+          place_name: trimmedPlace,
+          caption: nextCaption,
+        })
+        .eq('id', editingSpot.id)
+        .eq('user_id', user.id);
+
+      if (error) {
+        setEditError('Gagal memperbarui catatan. Coba sebentar lagi ya.');
+        void Haptics.notificationAsync(
+          Haptics.NotificationFeedbackType.Error
+        ).catch(() => {});
+        return;
+      }
+
+      setSpots((prev) =>
+        prev.map((item) =>
+          item.id === editingSpot.id
+            ? {
+                ...item,
+                place_name: trimmedPlace,
+                caption: nextCaption,
+              }
+            : item
+        )
+      );
+      setEditingSpot(null);
+      setEditError(null);
+      void Haptics.notificationAsync(
+        Haptics.NotificationFeedbackType.Success
+      ).catch(() => {});
+    } catch {
+      setEditError('Koneksi terganggu. Coba lagi beberapa saat ya.');
+      void Haptics.notificationAsync(
+        Haptics.NotificationFeedbackType.Error
+      ).catch(() => {});
+    } finally {
+      setSavingEdit(false);
+    }
+  }, [editingSpot, user, savingEdit, editPlaceName, editCaption]);
+
+  const filteredSpots = useMemo(() => {
+    if (!selectedMemberId) return spots;
+    return spots.filter((spot) => spot.user_id === selectedMemberId);
+  }, [spots, selectedMemberId]);
+
+  const slots = useMemo(
+    () =>
+      Array.from(
+        { length: TOTAL_SLOTS },
+        (_, index) => partyMembers[index] ?? null
+      ),
+    [partyMembers]
+  );
+
+  const listHeader = (
+    <View style={styles.listHeader}>
+      <RetroCard style={styles.headerCard}>
+        <View style={styles.headerTopRow}>
+          <View style={styles.partyIdentity}>
+            <Text style={styles.eyebrow}>QUEST LOG</Text>
+            <Text style={styles.partyTitle} numberOfLines={1}>
+              {party?.name ?? 'Party Jejak'}
+            </Text>
+          </View>
+
+          <View style={styles.headerActionGroup}>
+            <Pressable
+              onPress={handleToggleMembers}
+              accessibilityRole="button"
+              accessibilityLabel="Lihat anggota party"
+              style={({ pressed }) => [
+                styles.headerPillButton,
+                showMembers && styles.headerPillButtonActive,
+                pressed && styles.pressedFade,
+              ]}
+            >
+              <SymbolView
+                name={{ ios: 'person.2.fill', android: 'group', web: 'group' }}
+                size={14}
+                tintColor={COLORS.ink}
+              />
+              <Text style={styles.headerPillText}>
+                {partyMembers.length}/{TOTAL_SLOTS}
+              </Text>
+              <SymbolView
+                name={{
+                  ios: showMembers ? 'chevron.up' : 'chevron.down',
+                  android: showMembers ? 'expand_less' : 'expand_more',
+                  web: showMembers ? 'expand_less' : 'expand_more',
+                }}
+                size={13}
+                tintColor={COLORS.ink}
+              />
+            </Pressable>
+
+            <Pressable
+              onPress={handleSignOut}
+              disabled={signingOut}
+              accessibilityRole="button"
+              accessibilityLabel="Keluar akun"
+              style={({ pressed }) => [
+                styles.logoutPillButton,
+                pressed && styles.pressedFade,
+              ]}
+            >
+              <SymbolView
+                name={{
+                  ios: 'rectangle.portrait.and.arrow.right',
+                  android: 'logout',
+                  web: 'logout',
+                }}
+                size={14}
+                tintColor={COLORS.danger}
+              />
+            </Pressable>
+          </View>
+        </View>
+
+        <Pressable
+          onPress={handleShareInvite}
+          accessibilityRole="button"
+          accessibilityLabel="Bagikan kode undangan"
+          style={({ pressed }) => [
+            styles.inviteBar,
+            pressed && styles.pressedFade,
+          ]}
+        >
+          <View style={styles.inviteLeft}>
+            <Text style={styles.inviteLabel}>KODE:</Text>
+            <Text style={styles.inviteCode}>{party?.invite_code ?? '------'}</Text>
+          </View>
+          <View style={styles.inviteShareChip}>
+            <SymbolView
+              name={{
+                ios: 'square.and.arrow.up',
+                android: 'share',
+                web: 'share',
+              }}
+              size={13}
+              tintColor={COLORS.ink}
+            />
+            <Text style={styles.inviteShareText}>Bagikan</Text>
+          </View>
+        </Pressable>
+
+        {showMembers ? (
+          <View style={styles.membersDrawer}>
+            <View style={styles.membersDrawerHeader}>
+              <Text style={styles.membersDrawerTitle}>ANGGOTA GENG</Text>
+              <Text style={styles.membersDrawerHint}>Maks. 5 orang</Text>
+            </View>
+
+            <View style={styles.membersGrid}>
+              {slots.map((member, index) => {
+                if (!member) {
+                  return (
+                    <View key={`empty-${index}`} style={styles.emptySlotChip}>
+                      <Text style={styles.emptySlotChipText}>Slot kosong</Text>
+                    </View>
+                  );
+                }
+
+                const memberName =
+                  member.profile?.username?.trim() || 'Penjelajah';
+                const avatarColor =
+                  member.profile?.avatar_color ||
+                  AVATAR_COLORS[index % AVATAR_COLORS.length];
+                const isSelf = member.user_id === user?.id;
+                const isMemberLeader = member.user_id === party?.created_by;
+                const isKickingThis = kickingUserId === member.user_id;
+
+                return (
+                  <View key={member.id} style={styles.memberSlotChip}>
+                    <RetroAvatar
+                      avatarId={member.profile?.avatar_url}
+                      username={memberName}
+                      fallbackColor={avatarColor}
+                      size={26}
+                      rounded={6}
+                    />
+                    <Text style={styles.memberSlotName} numberOfLines={1}>
+                      {memberName}
+                      {isSelf ? ' (Kamu)' : ''}
+                    </Text>
+                    {isMemberLeader ? (
+                      <View style={styles.leaderTag}>
+                        <Text style={styles.leaderTagText}>KETUA</Text>
+                      </View>
+                    ) : null}
+                    {isLeader && !isSelf ? (
+                      <Pressable
+                        onPress={() => handleRequestKickMember(member)}
+                        disabled={
+                          Boolean(kickingUserId) ||
+                          partyActionLoading ||
+                          signingOut
+                        }
+                        hitSlop={6}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Keluarkan ${memberName}`}
+                        style={({ pressed }) => [
+                          styles.kickButton,
+                          pressed && styles.pressedFade,
+                          (Boolean(kickingUserId) || partyActionLoading) &&
+                            styles.kickButtonDisabled,
+                        ]}
+                      >
+                        <Text style={styles.kickButtonText}>
+                          {isKickingThis ? '...' : 'KICK'}
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
+                );
+              })}
+            </View>
+
+            <View style={styles.drawerActions}>
+              {isLeader ? (
+                <RetroButton
+                  title={
+                    partyActionLoading ? 'MEMBUBARKAN...' : 'BUBARKAN PARTY'
+                  }
+                  onPress={handleRequestDisbandParty}
+                  loading={partyActionLoading}
+                  disabled={Boolean(kickingUserId) || signingOut}
+                  size="sm"
+                  variant="primary"
+                />
+              ) : (
+                <RetroButton
+                  title={partyActionLoading ? 'KELUAR...' : 'KELUAR PARTY'}
+                  onPress={handleRequestLeaveParty}
+                  loading={partyActionLoading}
+                  disabled={Boolean(kickingUserId) || signingOut}
+                  size="sm"
+                  variant="gold"
+                />
+              )}
+
+              <RetroButton
+                title={signingOut ? 'KELUAR...' : 'KELUAR AKUN'}
+                onPress={handleSignOut}
+                loading={signingOut}
+                disabled={partyActionLoading || Boolean(kickingUserId)}
+                size="sm"
+                variant="surface"
+              />
+            </View>
+          </View>
+        ) : null}
+      </RetroCard>
+
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={styles.filterRow}
+      >
+        <Pressable
+          onPress={() => handleSelectFilter(null)}
+          style={[
+            styles.filterChip,
+            selectedMemberId === null && styles.filterChipActive,
+          ]}
+        >
+          <Text
+            style={[
+              styles.filterChipText,
+              selectedMemberId === null && styles.filterChipTextActive,
+            ]}
+          >
+            SEMUA
+          </Text>
+        </Pressable>
+
+        {partyMembers.map((member, index) => {
+          const memberName = member.profile?.username?.trim() || 'Penjelajah';
+          const avatarColor =
+            member.profile?.avatar_color ||
+            AVATAR_COLORS[index % AVATAR_COLORS.length];
+          const isSelected = selectedMemberId === member.user_id;
+
+          return (
+            <Pressable
+              key={member.id}
+              onPress={() => handleSelectFilter(member.user_id)}
+              style={[
+                styles.filterChip,
+                isSelected && styles.filterChipActive,
+              ]}
+            >
+              <RetroAvatar
+                avatarId={member.profile?.avatar_url}
+                username={memberName}
+                fallbackColor={avatarColor}
+                size={22}
+                rounded={6}
+              />
+              <Text
+                style={[
+                  styles.filterChipText,
+                  isSelected && styles.filterChipTextActive,
+                ]}
+                numberOfLines={1}
+              >
+                {memberName}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </ScrollView>
+
+      {feedError ? (
+        <View style={styles.errorBanner}>
+          <Text style={styles.errorBannerText}>{feedError}</Text>
+        </View>
+      ) : null}
+    </View>
+  );
+
+  const listEmpty = loadingSpots ? (
+    <View style={styles.loadingState}>
+      <ActivityIndicator size="large" color={COLORS.primary} />
+      <Text style={styles.loadingText}>Memuat jejak geng...</Text>
+    </View>
+  ) : (
+    <RetroCard style={styles.emptyCard}>
+      <View style={styles.emptyBody}>
+        <Text style={styles.emptyTitle}>
+          {selectedMemberId ? 'BELUM ADA FOTO' : 'BELUM ADA JEJAK'}
+        </Text>
+        <Text style={styles.emptyText}>
+          {selectedMemberId
+            ? 'Anggota ini belum mengunggah foto tempat singgah.'
+            : 'Belum ada jejak tersimpan. Tekan tab JEPRET untuk mulai!'}
+        </Text>
+        {selectedMemberId ? (
+          <RetroButton
+            title="LIHAT SEMUA"
+            onPress={() => handleSelectFilter(null)}
+            size="sm"
+            variant="gold"
+          />
+        ) : null}
+      </View>
+    </RetroCard>
+  );
+
+  return (
+    <SafeAreaView edges={['top', 'left', 'right']} style={styles.safeArea}>
+      <FlatList
+        data={filteredSpots}
+        keyExtractor={(item) => item.id}
+        renderItem={({ item }) => (
+          <SpotPostCard
+            spot={item}
+            currentUserId={user?.id ?? ''}
+            onToggleReaction={(spotId, emoji) =>
+              void handleToggleReaction(spotId, emoji)
+            }
+            onEdit={handleOpenEditModal}
+            onDelete={handleRequestDeleteSpot}
+            deleting={deletingSpotId === item.id}
+          />
+        )}
+        ListHeaderComponent={listHeader}
+        ListEmptyComponent={listEmpty}
+        contentContainerStyle={styles.listContent}
+        ItemSeparatorComponent={SpotSeparator}
+        showsVerticalScrollIndicator={false}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => void handleRefresh()}
+            tintColor={COLORS.primary}
+            colors={[COLORS.primary]}
+          />
+        }
+      />
+
+      <Modal
+        visible={Boolean(editingSpot)}
+        transparent
+        animationType="fade"
+        statusBarTranslucent
+        onRequestClose={handleCloseEditModal}
+      >
+        <KeyboardAvoidingView
+          style={styles.editModalBackdrop}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        >
+          <Animated.View
+            style={[
+              styles.editModalWrapper,
+              { transform: [{ scale: editModalScale }] },
+            ]}
+          >
+            <View pointerEvents="none" style={styles.editModalShadow} />
+            <View style={styles.editModalCard}>
+              <Text style={styles.editModalTitle}>EDIT JEJAK</Text>
+
+              <View style={styles.editModalFieldGroup}>
+                <Text style={styles.editModalLabel}>NAMA TEMPAT *</Text>
+                <TextInput
+                  value={editPlaceName}
+                  onChangeText={(text) => {
+                    setEditError(null);
+                    setEditPlaceName(text);
+                  }}
+                  placeholder="Misal: Kopi Klotok"
+                  placeholderTextColor={COLORS.inkMuted}
+                  maxLength={60}
+                  editable={!savingEdit}
+                  style={styles.editModalInput}
+                />
+              </View>
+
+              <View style={styles.editModalFieldGroup}>
+                <Text style={styles.editModalLabel}>
+                  CATATAN SINGKAT (OPSIONAL)
+                </Text>
+                <TextInput
+                  value={editCaption}
+                  onChangeText={(text) => {
+                    setEditError(null);
+                    setEditCaption(text);
+                  }}
+                  placeholder="Tulis ceritamu di tempat ini..."
+                  placeholderTextColor={COLORS.inkMuted}
+                  multiline
+                  numberOfLines={3}
+                  maxLength={160}
+                  editable={!savingEdit}
+                  style={[styles.editModalInput, styles.editModalCaptionInput]}
+                />
+              </View>
+
+              {editError ? (
+                <View style={styles.editModalErrorBox}>
+                  <Text style={styles.editModalErrorText}>{editError}</Text>
+                </View>
+              ) : null}
+
+              <View style={styles.editModalActions}>
+                <RetroButton
+                  title="BATAL"
+                  onPress={handleCloseEditModal}
+                  disabled={savingEdit}
+                  size="sm"
+                  variant="muted"
+                  style={styles.editModalButton}
+                />
+                <RetroButton
+                  title="SIMPAN"
+                  onPress={() => void handleSaveSpotEdit()}
+                  loading={savingEdit}
+                  size="sm"
+                  variant="secondary"
+                  style={styles.editModalButton}
+                />
+              </View>
+            </View>
+          </Animated.View>
+        </KeyboardAvoidingView>
+      </Modal>
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  safeArea: {
+    flex: 1,
+    backgroundColor: COLORS.background,
+  },
+  listContent: {
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    paddingBottom: 28,
+    flexGrow: 1,
+  },
+  listHeader: {
+    gap: 12,
+    marginBottom: 14,
+  },
+  headerCard: {
+    width: '100%',
+    padding: 14,
+  },
+  headerTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  partyIdentity: {
+    flex: 1,
+    gap: 2,
+  },
+  eyebrow: {
+    fontFamily: FONTS.pixel,
+    fontSize: 10,
+    color: COLORS.primary,
+    letterSpacing: 1.4,
+    includeFontPadding: false,
+  },
+  partyTitle: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 20,
+    color: COLORS.ink,
+    includeFontPadding: false,
+  },
+  headerActionGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  headerPillButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: COLORS.surfaceMuted,
+    borderWidth: 2,
+    borderColor: COLORS.ink,
+    borderRadius: 10,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+  },
+  headerPillButtonActive: {
+    backgroundColor: COLORS.gold,
+  },
+  headerPillText: {
+    fontFamily: FONTS.monoBold,
+    fontSize: 11,
+    color: COLORS.ink,
+  },
+  logoutPillButton: {
+    backgroundColor: '#FBE8EA',
+    borderWidth: 2,
+    borderColor: COLORS.ink,
+    borderRadius: 10,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  pressedFade: {
+    opacity: 0.75,
+  },
+  inviteBar: {
+    marginTop: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: COLORS.surfaceMuted,
+    borderWidth: 2,
+    borderColor: COLORS.ink,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  inviteLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  inviteLabel: {
+    fontFamily: FONTS.monoBold,
+    fontSize: 11,
+    color: COLORS.inkMuted,
+  },
+  inviteCode: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 15,
+    letterSpacing: 3,
+    color: COLORS.ink,
+    includeFontPadding: false,
+  },
+  inviteShareChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: COLORS.gold,
+    borderWidth: 1.5,
+    borderColor: COLORS.ink,
+    borderRadius: 7,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  inviteShareText: {
+    fontFamily: FONTS.monoBold,
+    fontSize: 11,
+    color: COLORS.ink,
+  },
+  membersDrawer: {
+    marginTop: 12,
+    paddingTop: 12,
+    borderTopWidth: 2,
+    borderTopColor: COLORS.surfaceMuted,
+    gap: 10,
+  },
+  membersDrawerHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  membersDrawerTitle: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 11,
+    color: COLORS.ink,
+    includeFontPadding: false,
+  },
+  membersDrawerHint: {
+    fontFamily: FONTS.mono,
+    fontSize: 11,
+    color: COLORS.inkMuted,
+  },
+  membersGrid: {
+    gap: 6,
+  },
+  memberSlotChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: COLORS.background,
+    borderWidth: 1.5,
+    borderColor: COLORS.ink,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  memberSlotName: {
+    flex: 1,
+    fontFamily: FONTS.monoBold,
+    fontSize: 12,
+    color: COLORS.ink,
+  },
+  leaderTag: {
+    backgroundColor: COLORS.gold,
+    borderWidth: 1,
+    borderColor: COLORS.ink,
+    borderRadius: 5,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  leaderTagText: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 8,
+    color: COLORS.ink,
+    includeFontPadding: false,
+  },
+  kickButton: {
+    backgroundColor: '#FBE8EA',
+    borderWidth: 1.5,
+    borderColor: COLORS.danger,
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  kickButtonDisabled: {
+    opacity: 0.55,
+  },
+  kickButtonText: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 9,
+    color: COLORS.danger,
+    includeFontPadding: false,
+  },
+  emptySlotChip: {
+    borderWidth: 1.5,
+    borderStyle: 'dashed',
+    borderColor: COLORS.inkMuted,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    backgroundColor: COLORS.surface,
+  },
+  emptySlotChipText: {
+    fontFamily: FONTS.mono,
+    fontSize: 11,
+    color: COLORS.inkMuted,
+  },
+  drawerActions: {
+    gap: 8,
+    marginTop: 2,
+  },
+  filterRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 2,
+  },
+  filterChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    backgroundColor: COLORS.surface,
+    borderWidth: 2,
+    borderColor: COLORS.ink,
+    borderRadius: 999,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+  },
+  filterChipActive: {
+    backgroundColor: COLORS.gold,
+  },
+  filterChipText: {
+    fontFamily: FONTS.monoBold,
+    fontSize: 12,
+    color: COLORS.inkMuted,
+    maxWidth: 120,
+  },
+  filterChipTextActive: {
+    color: COLORS.ink,
+  },
+  errorBanner: {
+    backgroundColor: '#FBE8EA',
+    borderWidth: 2,
+    borderColor: COLORS.danger,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+  },
+  errorBannerText: {
+    fontFamily: FONTS.mono,
+    fontSize: 12,
+    color: COLORS.danger,
+  },
+  itemSeparator: {
+    height: 16,
+  },
+  loadingState: {
+    paddingVertical: 48,
+    alignItems: 'center',
+    gap: 10,
+  },
+  loadingText: {
+    fontFamily: FONTS.mono,
+    fontSize: 13,
+    color: COLORS.inkMuted,
+  },
+  emptyCard: {
+    width: '100%',
+    marginTop: 8,
+  },
+  emptyBody: {
+    alignItems: 'center',
+    gap: 10,
+    paddingVertical: 14,
+  },
+  emptyTitle: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 15,
+    color: COLORS.ink,
+    includeFontPadding: false,
+  },
+  emptyText: {
+    fontFamily: FONTS.mono,
+    fontSize: 13,
+    lineHeight: 20,
+    color: COLORS.inkMuted,
+    textAlign: 'center',
+    maxWidth: 280,
+  },
+  editModalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(45, 42, 46, 0.55)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 22,
+  },
+  editModalWrapper: {
+    width: '100%',
+    maxWidth: 380,
+    position: 'relative',
+    paddingRight: 4,
+    paddingBottom: 4,
+  },
+  editModalShadow: {
+    position: 'absolute',
+    top: 4,
+    left: 4,
+    right: 0,
+    bottom: 0,
+    backgroundColor: COLORS.ink,
+    borderRadius: 16,
+  },
+  editModalCard: {
+    backgroundColor: COLORS.background,
+    borderWidth: 3,
+    borderColor: COLORS.ink,
+    borderRadius: 16,
+    paddingHorizontal: 18,
+    paddingVertical: 18,
+    gap: 12,
+  },
+  editModalTitle: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 16,
+    color: COLORS.ink,
+    includeFontPadding: false,
+  },
+  editModalFieldGroup: {
+    gap: 6,
+  },
+  editModalLabel: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 10,
+    color: COLORS.ink,
+    letterSpacing: 0.5,
+    includeFontPadding: false,
+  },
+  editModalInput: {
+    borderWidth: 2,
+    borderColor: COLORS.ink,
+    backgroundColor: COLORS.surface,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontFamily: FONTS.mono,
+    fontSize: 13,
+    color: COLORS.ink,
+  },
+  editModalCaptionInput: {
+    minHeight: 74,
+    textAlignVertical: 'top',
+  },
+  editModalErrorBox: {
+    borderWidth: 2,
+    borderColor: COLORS.danger,
+    backgroundColor: '#FBE8EA',
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  editModalErrorText: {
+    fontFamily: FONTS.mono,
+    fontSize: 12,
+    color: COLORS.danger,
+  },
+  editModalActions: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 4,
+  },
+  editModalButton: {
+    flex: 1,
+  },
+});

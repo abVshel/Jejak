@@ -1,18 +1,128 @@
-import { DarkTheme, DefaultTheme, ThemeProvider } from 'expo-router';
+import {
+  Silkscreen_400Regular,
+  Silkscreen_700Bold,
+} from '@expo-google-fonts/silkscreen';
+import {
+  SpaceMono_400Regular,
+  SpaceMono_700Bold,
+} from '@expo-google-fonts/space-mono';
+import { useFonts } from 'expo-font';
+import {
+  Stack,
+  useRootNavigationState,
+  useRouter,
+  useSegments,
+} from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
-import { useColorScheme } from 'react-native';
+import { StatusBar } from 'expo-status-bar';
+import { useEffect } from 'react';
+import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
 
-import { AnimatedSplashOverlay } from '@/components/animated-icon';
-import AppTabs from '@/components/app-tabs';
+import { COLORS, FONTS } from '@/constants/theme';
+import { AlertProvider } from '@/context/AlertContext';
+import { AuthProvider, useAuth } from '@/context/AuthContext';
 
-SplashScreen.preventAutoHideAsync();
+void SplashScreen.preventAutoHideAsync().catch(() => {});
 
-export default function TabLayout() {
-  const colorScheme = useColorScheme();
+function RootNavigator({ fontsReady }: { fontsReady: boolean }) {
+  const { session, party, isLoading } = useAuth();
+  const segments = useSegments();
+  const router = useRouter();
+  const rootNavigationState = useRootNavigationState();
+  const isNavigationReady = Boolean(rootNavigationState?.key);
+
+  useEffect(() => {
+    if (fontsReady && !isLoading) {
+      void SplashScreen.hideAsync().catch(() => {});
+    }
+  }, [fontsReady, isLoading]);
+
+  useEffect(() => {
+    if (!isNavigationReady || isLoading) return;
+
+    const inAuthGroup = segments[0] === '(auth)';
+    const authScreen = segments[1];
+    const inTabsGroup = segments[0] === '(tabs)';
+
+    if (!session) {
+      if (!inAuthGroup || authScreen !== 'login') {
+        router.replace('/(auth)/login');
+      }
+      return;
+    }
+
+    if (!party) {
+      if (!inAuthGroup || authScreen !== 'party') {
+        router.replace('/(auth)/party');
+      }
+      return;
+    }
+
+    if (!inTabsGroup) {
+      router.replace('/');
+    }
+  }, [isNavigationReady, isLoading, session, party, segments, router]);
+
   return (
-    <ThemeProvider value={colorScheme === 'dark' ? DarkTheme : DefaultTheme}>
-      <AnimatedSplashOverlay />
-      <AppTabs />
-    </ThemeProvider>
+    <View style={styles.container}>
+      <Stack
+        screenOptions={{
+          headerShown: false,
+          contentStyle: { backgroundColor: COLORS.background },
+        }}
+      >
+        <Stack.Screen name="(auth)" />
+        <Stack.Screen name="(tabs)" />
+      </Stack>
+
+      {isLoading ? (
+        <View style={[StyleSheet.absoluteFill, styles.loadingOverlay]}>
+          <ActivityIndicator size="large" color={COLORS.primary} />
+          <Text style={styles.loadingText}>Memuat Jejak...</Text>
+        </View>
+      ) : null}
+    </View>
   );
 }
+
+export default function RootLayout() {
+  const [fontsLoaded, fontError] = useFonts({
+    Silkscreen_400Regular,
+    Silkscreen_700Bold,
+    SpaceMono_400Regular,
+    SpaceMono_700Bold,
+  });
+
+  const fontsReady = fontsLoaded || Boolean(fontError);
+
+  if (!fontsReady) {
+    return null;
+  }
+
+  return (
+    <AlertProvider>
+      <AuthProvider>
+        <StatusBar style="dark" />
+        <RootNavigator fontsReady={fontsReady} />
+      </AuthProvider>
+    </AlertProvider>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+    backgroundColor: COLORS.background,
+  },
+  loadingOverlay: {
+    backgroundColor: COLORS.background,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 12,
+  },
+  loadingText: {
+    fontFamily: FONTS.mono,
+    fontSize: 13,
+    color: COLORS.inkMuted,
+  },
+});
