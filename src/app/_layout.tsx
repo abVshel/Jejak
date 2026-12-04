@@ -9,6 +9,7 @@ import {
 import { useFonts } from 'expo-font';
 import {
   Stack,
+  useGlobalSearchParams,
   useRootNavigationState,
   useRouter,
   useSegments,
@@ -27,6 +28,7 @@ void SplashScreen.preventAutoHideAsync().catch(() => {});
 function RootNavigator({ fontsReady }: { fontsReady: boolean }) {
   const { session, party, isLoading } = useAuth();
   const segments = useSegments();
+  const params = useGlobalSearchParams<{ mode?: string }>();
   const router = useRouter();
   const rootNavigationState = useRootNavigationState();
   const isNavigationReady = Boolean(rootNavigationState?.key);
@@ -43,6 +45,8 @@ function RootNavigator({ fontsReady }: { fontsReady: boolean }) {
     const inAuthGroup = segments[0] === '(auth)';
     const authScreen = segments[1];
     const inTabsGroup = segments[0] === '(tabs)';
+    const isAddingParty =
+      inAuthGroup && authScreen === 'party' && params.mode === 'add';
 
     if (!session) {
       if (!inAuthGroup || authScreen !== 'login') {
@@ -58,10 +62,18 @@ function RootNavigator({ fontsReady }: { fontsReady: boolean }) {
       return;
     }
 
-    if (!inTabsGroup) {
+    if (!inTabsGroup && !isAddingParty) {
       router.replace('/');
     }
-  }, [isNavigationReady, isLoading, session, party, segments, router]);
+  }, [
+    isNavigationReady,
+    isLoading,
+    session,
+    party,
+    segments,
+    params.mode,
+    router,
+  ]);
 
   return (
     <View style={styles.container}>

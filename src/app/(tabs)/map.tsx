@@ -17,6 +17,7 @@ import {
   Linking,
   Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   useAnimatedValue,
@@ -31,6 +32,10 @@ import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import { FilteredSpotImage } from '@/components/FilteredSpotImage';
 import { RetroButton } from '@/components/RetroButton';
 import { RetroCard } from '@/components/RetroCard';
+import {
+  SPOT_CATEGORIES,
+  type SpotCategory,
+} from '@/constants/spotCategories';
 import { COLORS, FONTS } from '@/constants/theme';
 import { useAlert } from '@/context/AlertContext';
 import { useAuth } from '@/context/AuthContext';
@@ -48,6 +53,7 @@ interface MapSpotItem {
   place_name: string;
   caption: string | null;
   photo_url: string;
+  category?: string | null;
   latitude: number;
   longitude: number;
   area_name: string | null;
@@ -516,7 +522,7 @@ async function fetchPartyMapSpots(partyId: string): Promise<{
   const { data, error } = await supabase
     .from('spots')
     .select(
-      'id, party_id, user_id, place_name, caption, photo_url, latitude, longitude, area_name, created_at, profiles(username, avatar_color)'
+      'id, party_id, user_id, place_name, caption, photo_url, category, latitude, longitude, area_name, created_at, profiles(username, avatar_color)'
     )
     .eq('party_id', partyId)
     .not('latitude', 'is', null)
@@ -587,6 +593,9 @@ export default function MapScreen() {
   const lastLatestSpotIdRef = useRef<string | null>(null);
 
   const [spots, setSpots] = useState<MapSpotItem[]>([]);
+  const [selectedCategory, setSelectedCategory] = useState<SpotCategory | null>(
+    null
+  );
   const [initialMapConfig, setInitialMapConfig] =
     useState<InitialMapConfig | null>(null);
   const [isMapReady, setIsMapReady] = useState(false);
@@ -604,7 +613,15 @@ export default function MapScreen() {
   const cardTranslateY = useAnimatedValue(240);
   const cardOpacity = useAnimatedValue(0);
 
-  const spotClusters = useMemo(() => groupSpotsIntoClusters(spots), [spots]);
+  const filteredSpots = useMemo(() => {
+    if (!selectedCategory) return spots;
+    return spots.filter((spot) => spot.category === selectedCategory);
+  }, [spots, selectedCategory]);
+
+  const spotClusters = useMemo(
+    () => groupSpotsIntoClusters(filteredSpots),
+    [filteredSpots]
+  );
   const selectedCluster = useMemo(
     () =>
       spotClusters.find((cluster) => cluster.id === selectedClusterId) ?? null,
@@ -771,6 +788,17 @@ export default function MapScreen() {
       }),
     ]).start();
   }, [selectedClusterKey, cardTranslateY, cardOpacity]);
+
+  const handleSelectCategory = useCallback(
+    (nextCategory: SpotCategory | null) => {
+      if (selectedCategory === nextCategory) return;
+      void Haptics.selectionAsync().catch(() => {});
+      setSelectedCategory(nextCategory);
+      setSelectedClusterId(null);
+      setActiveSlideIndex(0);
+    },
+    [selectedCategory]
+  );
 
   const handleClosePreview = () => {
     if (!selectedClusterId) return;
@@ -991,48 +1019,99 @@ export default function MapScreen() {
 
       <View
         pointerEvents="box-none"
-        style={[styles.topOverlay, { top: insets.top + 12 }]}
+        style={[styles.topControlsStack, { top: insets.top + 12 }]}
       >
-        <View style={styles.titlePillWrapper}>
-          <View pointerEvents="none" style={styles.pillShadow} />
-          <View style={styles.titlePill}>
-            <Text style={styles.titlePillText}>PETA JEJAK</Text>
-            <View style={styles.spotCountChip}>
-              <Text style={styles.spotCountText}>{spots.length} SPOT</Text>
+        <View pointerEvents="box-none" style={styles.topOverlay}>
+          <View style={styles.titlePillWrapper}>
+            <View pointerEvents="none" style={styles.pillShadow} />
+            <View style={styles.titlePill}>
+              <Text style={styles.titlePillText}>PETA JEJAK</Text>
+              <View style={styles.spotCountChip}>
+                <Text style={styles.spotCountText}>
+                  {filteredSpots.length} SPOT
+                </Text>
+              </View>
             </View>
           </View>
+
+          <Pressable
+            onPress={() => void handleCenterOnUser()}
+            disabled={locatingUser}
+            accessibilityRole="button"
+            accessibilityLabel="Pusatkan ke lokasiku"
+            style={styles.locateButtonWrapper}
+          >
+            {({ pressed }) => (
+              <>
+                <View pointerEvents="none" style={styles.pillShadow} />
+                <View
+                  style={[
+                    styles.locateButtonFace,
+                    pressed && styles.locateButtonPressed,
+                  ]}
+                >
+                  {locatingUser ? (
+                    <ActivityIndicator size="small" color={COLORS.ink} />
+                  ) : null}
+                  <Text style={styles.locateButtonText}>📍 Lokasiku</Text>
+                </View>
+              </>
+            )}
+          </Pressable>
         </View>
 
-        <Pressable
-          onPress={() => void handleCenterOnUser()}
-          disabled={locatingUser}
-          accessibilityRole="button"
-          accessibilityLabel="Pusatkan ke lokasiku"
-          style={styles.locateButtonWrapper}
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.categoryFilterRow}
         >
-          {({ pressed }) => (
-            <>
-              <View pointerEvents="none" style={styles.pillShadow} />
-              <View
-                style={[
-                  styles.locateButtonFace,
-                  pressed && styles.locateButtonPressed,
+          <Pressable
+            onPress={() => handleSelectCategory(null)}
+            accessibilityRole="button"
+            accessibilityLabel="Tampilkan semua kategori"
+            style={({ pressed }) => [
+              styles.categoryFilterChip,
+              selectedCategory === null && styles.categoryFilterChipActive,
+              pressed && styles.closeButtonPressed,
+            ]}
+          >
+            <Text
+              style={[
+                styles.categoryFilterText,
+                selectedCategory === null && styles.categoryFilterTextActive,
+              ]}
+            >
+              Semua
+            </Text>
+          </Pressable>
+
+          {SPOT_CATEGORIES.map((category) => {
+            const isActive = selectedCategory === category.id;
+            return (
+              <Pressable
+                key={category.id}
+                onPress={() => handleSelectCategory(category.id)}
+                accessibilityRole="button"
+                accessibilityLabel={`Filter kategori ${category.label}`}
+                style={({ pressed }) => [
+                  styles.categoryFilterChip,
+                  isActive && styles.categoryFilterChipActive,
+                  pressed && styles.closeButtonPressed,
                 ]}
               >
-                {locatingUser ? (
-                  <ActivityIndicator size="small" color={COLORS.ink} />
-                ) : null}
-                <Text style={styles.locateButtonText}>📍 Lokasiku</Text>
-              </View>
-            </>
-          )}
-        </Pressable>
+                <Text style={styles.categoryFilterEmoji}>
+                  {category.emoji}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
       </View>
 
       {mapNotice ? (
         <View
           pointerEvents="none"
-          style={[styles.noticeContainer, { top: insets.top + 68 }]}
+          style={[styles.noticeContainer, { top: insets.top + 108 }]}
         >
           <View style={styles.noticePill}>
             <Text style={styles.noticeText}>{mapNotice}</Text>
@@ -1242,18 +1321,25 @@ export default function MapScreen() {
             </Pressable>
           </RetroCard>
         </Animated.View>
-      ) : spots.length === 0 ? (
+      ) : filteredSpots.length === 0 ? (
         <View style={styles.bottomSheetContainer}>
           <RetroCard style={styles.emptyCard}>
             <View style={styles.emptyBody}>
               <Text style={styles.emptyText}>
-                Peta masih kosong. Jepret tempat nongkrong pertamamu untuk
-                membuka wilayah baru!
+                {selectedCategory
+                  ? 'Belum ada spot untuk kategori ini.'
+                  : 'Peta masih kosong. Jepret tempat nongkrong pertamamu untuk membuka wilayah baru!'}
               </Text>
               <RetroButton
-                title="JEPRET SEKARANG"
-                onPress={() => router.navigate('/capture')}
-                variant="primary"
+                title={selectedCategory ? 'LIHAT SEMUA' : 'JEPRET SEKARANG'}
+                onPress={() => {
+                  if (selectedCategory) {
+                    handleSelectCategory(null);
+                  } else {
+                    router.navigate('/capture');
+                  }
+                }}
+                variant={selectedCategory ? 'gold' : 'primary'}
                 size="sm"
                 style={styles.emptyButton}
               />
@@ -1288,14 +1374,49 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: COLORS.background,
   },
-  topOverlay: {
+  topControlsStack: {
     position: 'absolute',
     left: 14,
     right: 14,
+    gap: 8,
+  },
+  topOverlay: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 10,
+  },
+  categoryFilterRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingVertical: 1,
+  },
+  categoryFilterChip: {
+    backgroundColor: 'rgba(255, 253, 249, 0.95)',
+    borderWidth: 2,
+    borderColor: COLORS.ink,
+    borderRadius: 999,
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  categoryFilterChipActive: {
+    backgroundColor: '#E9B84A',
+  },
+  categoryFilterText: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 10,
+    color: COLORS.inkMuted,
+    includeFontPadding: false,
+  },
+  categoryFilterTextActive: {
+    color: COLORS.ink,
+  },
+  categoryFilterEmoji: {
+    fontSize: 14,
+    lineHeight: 17,
   },
   titlePillWrapper: {
     position: 'relative',

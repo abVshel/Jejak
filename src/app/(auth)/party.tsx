@@ -1,5 +1,5 @@
 import * as Haptics from 'expo-haptics';
-import { useRouter } from 'expo-router';
+import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useState } from 'react';
 import {
   KeyboardAvoidingView,
@@ -17,7 +17,11 @@ import { RetroButton } from '@/components/RetroButton';
 import { RetroCard } from '@/components/RetroCard';
 import { COLORS, FONTS } from '@/constants/theme';
 import { useAlert } from '@/context/AlertContext';
-import { type PartyCapacityTier, useAuth } from '@/context/AuthContext';
+import {
+  MAX_USER_PARTIES,
+  type PartyCapacityTier,
+  useAuth,
+} from '@/context/AuthContext';
 import { supabase } from '@/lib/supabase';
 
 const DEFAULT_MAX_MEMBERS: PartyCapacityTier = 5;
@@ -45,8 +49,9 @@ function generateInviteCode(length = 6): string {
 
 export default function PartyScreen() {
   const router = useRouter();
+  const { mode } = useLocalSearchParams<{ mode?: string }>();
   const { showAlert } = useAlert();
-  const { user, profile, refreshParty, signOut } = useAuth();
+  const { user, profile, userParties, refreshParty, signOut } = useAuth();
 
   const [partyName, setPartyName] = useState('');
   const [selectedTier, setSelectedTier] = useState<PartyCapacityTier>(
@@ -62,6 +67,28 @@ export default function PartyScreen() {
 
   const isBusy = creating || joining || signingOut;
   const displayName = profile?.username?.trim() || 'Penjelajah';
+  const showBackButton = mode === 'add' || userParties.length > 0;
+
+  const checkHasReachedPartyLimit = async (): Promise<boolean> => {
+    if (!user) return false;
+    const { count, error } = await supabase
+      .from('party_members')
+      .select('id', { count: 'exact', head: true })
+      .eq('user_id', user.id);
+
+    const activeCount = error || count === null ? userParties.length : count;
+    if (activeCount >= MAX_USER_PARTIES) {
+      void Haptics.notificationAsync(
+        Haptics.NotificationFeedbackType.Warning
+      ).catch(() => {});
+      showAlert({
+        title: 'Batas Party Tercapai',
+        message: `Kamu sudah tergabung di ${MAX_USER_PARTIES} party aktif (batas maksimal). Keluar atau bubarkan salah satu party dulu ya.`,
+      });
+      return true;
+    }
+    return false;
+  };
 
   const handleCreateParty = async () => {
     if (isBusy || !user) return;
@@ -78,6 +105,10 @@ export default function PartyScreen() {
     setCreating(true);
 
     try {
+      if (await checkHasReachedPartyLimit()) {
+        return;
+      }
+
       let createdPartyId: string | null = null;
 
       for (let attempt = 0; attempt < 5; attempt += 1) {
@@ -121,7 +152,10 @@ export default function PartyScreen() {
         return;
       }
 
-      await refreshParty();
+      await refreshParty({
+        preferredPartyId: createdPartyId,
+        silentExitAlert: true,
+      });
       router.replace('/');
     } catch {
       setCreateError('Terjadi gangguan koneksi. Coba lagi sebentar ya.');
@@ -158,6 +192,22 @@ export default function PartyScreen() {
 
       if (!targetParty) {
         setJoinError('Kode undangan tidak ditemukan. Coba periksa lagi ya.');
+        return;
+      }
+
+      const alreadyMember = userParties.some(
+        (existing) => existing.id === targetParty.id
+      );
+      if (alreadyMember) {
+        await refreshParty({
+          preferredPartyId: targetParty.id,
+          silentExitAlert: true,
+        });
+        router.replace('/');
+        return;
+      }
+
+      if (await checkHasReachedPartyLimit()) {
         return;
       }
 
@@ -198,7 +248,10 @@ export default function PartyScreen() {
 
       if (insertError) {
         if (insertError.code === '23505') {
-          await refreshParty();
+          await refreshParty({
+            preferredPartyId: targetParty.id,
+            silentExitAlert: true,
+          });
           router.replace('/');
           return;
         }
@@ -222,7 +275,10 @@ export default function PartyScreen() {
         return;
       }
 
-      await refreshParty();
+      await refreshParty({
+        preferredPartyId: targetParty.id,
+        silentExitAlert: true,
+      });
       router.replace('/');
     } catch {
       setJoinError('Terjadi gangguan koneksi. Coba lagi sebentar ya.');
@@ -259,6 +315,26 @@ export default function PartyScreen() {
           showsVerticalScrollIndicator={false}
         >
           <View style={styles.headerBlock}>
+            {showBackButton ? (
+              <Pressable
+                onPress={() => {
+                  void Haptics.selectionAsync().catch(() => {});
+                  if (router.canGoBack()) {
+                    router.back();
+                  } else {
+                    router.replace('/');
+                  }
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="Kembali ke Jejak"
+                style={({ pressed }) => [
+                  styles.backButton,
+                  pressed && styles.tierCardPressed,
+                ]}
+              >
+                <Text style={styles.backButtonText}>← KEMBALI KE JEJAK</Text>
+              </Pressable>
+            ) : null}
             <Text style={styles.greeting}>HALO, {displayName.toUpperCase()}!</Text>
             <Text style={styles.subtitle}>
               Buat geng baru (2–20 orang) atau gabung ke party teman untuk mulai
@@ -433,6 +509,22 @@ const styles = StyleSheet.create({
   },
   headerBlock: {
     gap: 6,
+  },
+  backButton: {
+    alignSelf: 'flex-start',
+    backgroundColor: COLORS.surface,
+    borderWidth: 2,
+    borderColor: COLORS.ink,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    marginBottom: 4,
+  },
+  backButtonText: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 10,
+    color: COLORS.ink,
+    includeFontPadding: false,
   },
   greeting: {
     fontFamily: FONTS.pixelBold,

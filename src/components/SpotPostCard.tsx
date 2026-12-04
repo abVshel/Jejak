@@ -30,6 +30,7 @@ import ViewShot, {
 import { FilteredSpotImage } from '@/components/FilteredSpotImage';
 import { RetroAvatar } from '@/components/RetroAvatar';
 import { RetroCard } from '@/components/RetroCard';
+import { getSpotCategoryMeta } from '@/constants/spotCategories';
 import { COLORS, FONTS } from '@/constants/theme';
 import { useAlert } from '@/context/AlertContext';
 
@@ -86,6 +87,7 @@ export interface SpotItem {
   place_name: string;
   caption: string | null;
   photo_url: string;
+  category?: string | null;
   latitude: number | null;
   longitude: number | null;
   area_name: string | null;
@@ -282,6 +284,7 @@ export function SpotPostCard({
   const relativeTime = formatRelativeTime(spot.created_at);
   const polaroidDate = formatPolaroidDate(spot.created_at);
   const trimmedCaption = spot.caption?.trim() ?? '';
+  const categoryMeta = getSpotCategoryMeta(spot.category);
 
   const reactionGroups = useMemo(() => {
     const grouped = new Map<string, { count: number; hasReacted: boolean }>();
@@ -615,10 +618,26 @@ export function SpotPostCard({
           <View style={styles.polaroidBody}>
             <View style={styles.locationBlock}>
               <Text style={styles.placeName}>{spot.place_name}</Text>
-              {spot.area_name ? (
-                <Text style={styles.areaName} numberOfLines={1}>
-                  📍 {spot.area_name}
-                </Text>
+              {spot.area_name || categoryMeta ? (
+                <View style={styles.areaCategoryRow}>
+                  {spot.area_name ? (
+                    <Text style={styles.areaName} numberOfLines={1}>
+                      📍 {spot.area_name}
+                    </Text>
+                  ) : null}
+                  {categoryMeta ? (
+                    <View
+                      style={[
+                        styles.categoryMiniBadge,
+                        { backgroundColor: categoryMeta.bgColor },
+                      ]}
+                    >
+                      <Text style={styles.categoryMiniText}>
+                        {categoryMeta.emoji} {categoryMeta.label}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
               ) : null}
             </View>
 
@@ -1015,7 +1034,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 2,
   },
   locationBlock: {
-    gap: 3,
+    gap: 4,
   },
   placeName: {
     fontFamily: FONTS.pixelBold,
@@ -1023,10 +1042,31 @@ const styles = StyleSheet.create({
     color: COLORS.ink,
     includeFontPadding: false,
   },
+  areaCategoryRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
   areaName: {
+    flex: 1,
+    minWidth: 0,
     fontFamily: FONTS.monoBold,
     fontSize: 12,
     color: COLORS.secondary,
+  },
+  categoryMiniBadge: {
+    flexShrink: 0,
+    borderWidth: 1.5,
+    borderColor: COLORS.ink,
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  categoryMiniText: {
+    fontFamily: FONTS.monoBold,
+    fontSize: 10,
+    color: COLORS.ink,
   },
   caption: {
     fontFamily: FONTS.mono,

@@ -1,4 +1,5 @@
 import type { Session, User } from '@supabase/supabase-js';
+import * as SecureStore from 'expo-secure-store';
 import {
   createContext,
   useCallback,
@@ -9,9 +10,26 @@ import {
   useState,
   type ReactNode,
 } from 'react';
+import { Platform } from 'react-native';
 import { COLORS } from '@/constants/theme';
 import { useAlert } from '@/context/AlertContext';
 import { supabase } from '@/lib/supabase';
+
+export const MAX_USER_PARTIES = 3;
+const ACTIVE_PARTY_STORAGE_PREFIX = 'jejak_active_party_';
+
+export const VIBE_STATUS_OPTIONS = [
+  { emoji: '☕', text: 'Lagi Ngopi' },
+  { emoji: '🛵', text: 'Lagi OTW' },
+  { emoji: '💻', text: 'Lagi Nugas' },
+  { emoji: '🍽️', text: 'Cari Makan' },
+  { emoji: '💤', text: 'Santai Dulu' },
+] as const;
+
+export type VibeStatusInput = {
+  emoji: string;
+  text: string;
+};
 
 export const AVATAR_COLORS = [
   COLORS.primary,
@@ -26,7 +44,28 @@ export interface Profile {
   username: string | null;
   avatar_color: string | null;
   avatar_url: string | null;
+  vibe_emoji?: string | null;
+  vibe_text?: string | null;
+  vibe_expires_at?: string | null;
   created_at: string;
+}
+
+export function getActiveProfileVibe(
+  profile?: Pick<Profile, 'vibe_emoji' | 'vibe_text' | 'vibe_expires_at'> | null
+): { emoji: string; text: string } | null {
+  if (!profile?.vibe_emoji || !profile.vibe_expires_at) {
+    return null;
+  }
+
+  const expiresMs = new Date(profile.vibe_expires_at).getTime();
+  if (Number.isNaN(expiresMs) || expiresMs <= Date.now()) {
+    return null;
+  }
+
+  return {
+    emoji: profile.vibe_emoji,
+    text: profile.vibe_text?.trim() || '',
+  };
 }
 
 export type PartyCapacityTier = 2 | 5 | 10 | 20;
@@ -50,6 +89,7 @@ export interface PartyMember {
 
 export interface RefreshPartyOptions {
   silentExitAlert?: boolean;
+  preferredPartyId?: string;
 }
 
 export interface AuthContextValue {
@@ -57,15 +97,58 @@ export interface AuthContextValue {
   user: User | null;
   profile: Profile | null;
   party: Party | null;
+  activeParty: Party | null;
+  userParties: Party[];
   partyMembers: PartyMember[];
   isLoading: boolean;
   refreshParty: (options?: RefreshPartyOptions) => Promise<boolean>;
+  switchActiveParty: (partyId: string) => Promise<boolean>;
+  updateMyVibe: (vibe: VibeStatusInput | null) => Promise<boolean>;
   beginSelfPartyExit: (partyId: string) => void;
   clearSelfPartyExit: (partyId: string) => void;
   signOut: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
+
+async function readStoredActivePartyId(userId: string): Promise<string | null> {
+  const key = `${ACTIVE_PARTY_STORAGE_PREFIX}${userId}`;
+  try {
+    if (Platform.OS === 'web') {
+      if (typeof localStorage === 'undefined') return null;
+      return localStorage.getItem(key);
+    }
+    return await SecureStore.getItemAsync(key);
+  } catch {
+    return null;
+  }
+}
+
+async function writeStoredActivePartyId(
+  userId: string,
+  partyId: string | null
+): Promise<void> {
+  const key = `${ACTIVE_PARTY_STORAGE_PREFIX}${userId}`;
+  try {
+    if (Platform.OS === 'web') {
+      if (typeof localStorage === 'undefined') return;
+      if (partyId) {
+        localStorage.setItem(key, partyId);
+      } else {
+        localStorage.removeItem(key);
+      }
+      return;
+    }
+
+    if (partyId) {
+      await SecureStore.setItemAsync(key, partyId);
+    } else {
+      await SecureStore.deleteItemAsync(key);
+    }
+  } catch {
+    // Abaikan kegagalan penyimpanan lokal non-kritis.
+  }
+}
 
 function pickDefaultAvatarColor(seed: string): string {
   let hash = 0;
@@ -78,7 +161,9 @@ function pickDefaultAvatarColor(seed: string): string {
 async function fetchProfileForUser(targetUser: User): Promise<Profile | null> {
   const { data: existingProfile, error: selectError } = await supabase
     .from('profiles')
-    .select('id, username, avatar_color, avatar_url, created_at')
+    .select(
+      'id, username, avatar_color, avatar_url, vibe_emoji, vibe_text, vibe_expires_at, created_at'
+    )
     .eq('id', targetUser.id)
     .maybeSingle();
 
@@ -110,7 +195,9 @@ async function fetchProfileForUser(targetUser: User): Promise<Profile | null> {
       },
       { onConflict: 'id' }
     )
-    .select('id, username, avatar_color, avatar_url, created_at')
+    .select(
+      'id, username, avatar_color, avatar_url, vibe_emoji, vibe_text, vibe_expires_at, created_at'
+    )
     .maybeSingle();
 
   return (createdProfile as Profile | null) ?? null;
@@ -120,6 +207,7 @@ type FetchPartyResult =
   | {
       status: 'ok';
       party: Party;
+      userParties: Party[];
       members: PartyMember[];
     }
   | {
@@ -129,49 +217,78 @@ type FetchPartyResult =
       status: 'error';
     };
 
-async function fetchPartyForUser(userId: string): Promise<FetchPartyResult> {
-  const { data: membership, error: membershipError } = await supabase
+async function fetchPartyForUser(
+  userId: string,
+  preferredPartyId?: string | null
+): Promise<FetchPartyResult> {
+  const { data: memberships, error: membershipError } = await supabase
     .from('party_members')
-    .select('party_id')
+    .select('party_id, joined_at')
     .eq('user_id', userId)
-    .order('joined_at', { ascending: false })
-    .limit(1)
-    .maybeSingle();
+    .order('joined_at', { ascending: false });
 
   if (membershipError) {
     return { status: 'error' };
   }
 
-  if (!membership?.party_id) {
+  if (!memberships || memberships.length === 0) {
+    await writeStoredActivePartyId(userId, null);
     return { status: 'none' };
   }
 
-  const { data: partyRow, error: partyError } = await supabase
+  const orderedPartyIds = memberships.map((item) => item.party_id);
+  const { data: partyRows, error: partyError } = await supabase
     .from('parties')
     .select('id, name, invite_code, max_members, created_by, created_at')
-    .eq('id', membership.party_id)
-    .maybeSingle();
+    .in('id', orderedPartyIds);
 
   if (partyError) {
     return { status: 'error' };
   }
 
-  if (!partyRow) {
+  if (!partyRows || partyRows.length === 0) {
     return { status: 'none' };
   }
 
-  const normalizedParty: Party = {
-    ...(partyRow as Party),
-    max_members:
-      typeof partyRow.max_members === 'number' && partyRow.max_members > 0
-        ? partyRow.max_members
-        : 5,
-  };
+  const partyById = new Map<string, Party>();
+  for (const row of partyRows) {
+    partyById.set(row.id, {
+      ...(row as Party),
+      max_members:
+        typeof row.max_members === 'number' && row.max_members > 0
+          ? row.max_members
+          : 5,
+    });
+  }
+
+  const userParties: Party[] = [];
+  for (const partyId of orderedPartyIds) {
+    const partyItem = partyById.get(partyId);
+    if (partyItem) {
+      userParties.push(partyItem);
+    }
+    if (userParties.length >= MAX_USER_PARTIES) {
+      break;
+    }
+  }
+
+  if (userParties.length === 0) {
+    return { status: 'none' };
+  }
+
+  const storedPartyId =
+    preferredPartyId ?? (await readStoredActivePartyId(userId));
+  const resolvedActiveParty =
+    (storedPartyId
+      ? userParties.find((item) => item.id === storedPartyId)
+      : undefined) ?? userParties[0];
+
+  await writeStoredActivePartyId(userId, resolvedActiveParty.id);
 
   const { data: rawMembers } = await supabase
     .from('party_members')
     .select('id, party_id, user_id, joined_at')
-    .eq('party_id', partyRow.id)
+    .eq('party_id', resolvedActiveParty.id)
     .order('joined_at', { ascending: true });
 
   const memberRows = rawMembers ?? [];
@@ -181,7 +298,9 @@ async function fetchPartyForUser(userId: string): Promise<FetchPartyResult> {
   if (userIds.length > 0) {
     const { data: profileRows } = await supabase
       .from('profiles')
-      .select('id, username, avatar_color, avatar_url, created_at')
+      .select(
+        'id, username, avatar_color, avatar_url, vibe_emoji, vibe_text, vibe_expires_at, created_at'
+      )
       .in('id', userIds);
 
     if (profileRows) {
@@ -201,7 +320,8 @@ async function fetchPartyForUser(userId: string): Promise<FetchPartyResult> {
 
   return {
     status: 'ok',
-    party: normalizedParty,
+    party: resolvedActiveParty,
+    userParties,
     members,
   };
 }
@@ -211,6 +331,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
   const [profile, setProfile] = useState<Profile | null>(null);
   const [party, setParty] = useState<Party | null>(null);
+  const [userParties, setUserParties] = useState<Party[]>([]);
   const [partyMembers, setPartyMembers] = useState<PartyMember[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
 
@@ -258,11 +379,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         currentMembershipIdRef.current = myMembership?.id ?? null;
         notifiedRemovedPartyIdRef.current = null;
         setParty(partyData.party);
+        setUserParties(partyData.userParties);
         setPartyMembers(partyData.members);
       } else if (partyData.status === 'none') {
         activePartyIdRef.current = null;
         currentMembershipIdRef.current = null;
         setParty(null);
+        setUserParties([]);
         setPartyMembers([]);
       }
     } finally {
@@ -291,6 +414,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         notifiedRemovedPartyIdRef.current = null;
         setProfile(null);
         setParty(null);
+        setUserParties([]);
         setPartyMembers([]);
         setIsLoading(false);
         return;
@@ -322,13 +446,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         activePartyIdRef.current = null;
         currentMembershipIdRef.current = null;
         setParty(null);
+        setUserParties([]);
         setPartyMembers([]);
         return false;
       }
 
       const [nextProfile, partyData] = await Promise.all([
         fetchProfileForUser(currentUser),
-        fetchPartyForUser(currentUser.id),
+        fetchPartyForUser(currentUser.id, options?.preferredPartyId),
       ]);
 
       setProfile(nextProfile);
@@ -338,13 +463,41 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
 
       if (partyData.status === 'ok') {
+        const previousStillExists = previousPartyId
+          ? partyData.userParties.some((p) => p.id === previousPartyId)
+          : true;
+
+        if (
+          previousPartyId &&
+          !previousStillExists &&
+          !options?.silentExitAlert &&
+          selfExitPartyIdRef.current !== previousPartyId &&
+          notifiedRemovedPartyIdRef.current !== previousPartyId
+        ) {
+          notifiedRemovedPartyIdRef.current = previousPartyId;
+          showAlert({
+            title: 'Info Party',
+            message:
+              'Kamu sudah tidak tergabung di party ini atau party telah dibubarkan.',
+          });
+        }
+
+        if (selfExitPartyIdRef.current === previousPartyId) {
+          selfExitPartyIdRef.current = null;
+        }
+
         const myMembership = partyData.members.find(
           (m) => m.user_id === currentUser.id
         );
         activePartyIdRef.current = partyData.party.id;
         currentMembershipIdRef.current = myMembership?.id ?? null;
-        notifiedRemovedPartyIdRef.current = null;
+        if (partyData.party.id !== previousPartyId && !previousStillExists) {
+          // Biarkan state removal alert tetap terekam agar tidak muncul ganda.
+        } else {
+          notifiedRemovedPartyIdRef.current = null;
+        }
         setParty(partyData.party);
+        setUserParties(partyData.userParties);
         setPartyMembers(partyData.members);
         return true;
       }
@@ -352,6 +505,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       activePartyIdRef.current = null;
       currentMembershipIdRef.current = null;
       setParty(null);
+      setUserParties([]);
       setPartyMembers([]);
 
       if (
@@ -438,6 +592,87 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, [activePartyId, activeUserId, refreshParty]);
 
+  const switchActiveParty = useCallback(
+    async (partyId: string): Promise<boolean> => {
+      const currentUser = session?.user;
+      if (!currentUser) return false;
+
+      await writeStoredActivePartyId(currentUser.id, partyId);
+      return refreshParty({
+        preferredPartyId: partyId,
+        silentExitAlert: true,
+      });
+    },
+    [session?.user, refreshParty]
+  );
+
+  const updateMyVibe = useCallback(
+    async (vibe: VibeStatusInput | null): Promise<boolean> => {
+      const currentUser = session?.user;
+      if (!currentUser) return false;
+
+      const nextEmoji = vibe?.emoji ?? null;
+      const nextText = vibe?.text ?? null;
+      const nextExpiresAt = vibe
+        ? new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString()
+        : null;
+
+      const previousProfile = profile;
+      const previousMembers = partyMembers;
+
+      setProfile((prev) =>
+        prev
+          ? {
+              ...prev,
+              vibe_emoji: nextEmoji,
+              vibe_text: nextText,
+              vibe_expires_at: nextExpiresAt,
+            }
+          : prev
+      );
+      setPartyMembers((prev) =>
+        prev.map((member) =>
+          member.user_id === currentUser.id && member.profile
+            ? {
+                ...member,
+                profile: {
+                  ...member.profile,
+                  vibe_emoji: nextEmoji,
+                  vibe_text: nextText,
+                  vibe_expires_at: nextExpiresAt,
+                },
+              }
+            : member
+        )
+      );
+
+      try {
+        const { error } = await supabase
+          .from('profiles')
+          .update({
+            vibe_emoji: nextEmoji,
+            vibe_text: nextText,
+            vibe_expires_at: nextExpiresAt,
+          })
+          .eq('id', currentUser.id);
+
+        if (error) {
+          throw error;
+        }
+        return true;
+      } catch {
+        setProfile(previousProfile);
+        setPartyMembers(previousMembers);
+        showAlert({
+          title: 'Gagal Mengatur Status',
+          message: 'Status vibe belum tersimpan. Coba lagi sebentar ya.',
+        });
+        return false;
+      }
+    },
+    [session?.user, profile, partyMembers, showAlert]
+  );
+
   const signOut = useCallback(async () => {
     requestSeqRef.current += 1;
     loadedUserIdRef.current = null;
@@ -449,6 +684,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setSession(null);
     setProfile(null);
     setParty(null);
+    setUserParties([]);
     setPartyMembers([]);
   }, []);
 
@@ -458,9 +694,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       user: session?.user ?? null,
       profile,
       party,
+      activeParty: party,
+      userParties,
       partyMembers,
       isLoading,
       refreshParty,
+      switchActiveParty,
+      updateMyVibe,
       beginSelfPartyExit,
       clearSelfPartyExit,
       signOut,
@@ -469,9 +709,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       session,
       profile,
       party,
+      userParties,
       partyMembers,
       isLoading,
       refreshParty,
+      switchActiveParty,
+      updateMyVibe,
       beginSelfPartyExit,
       clearSelfPartyExit,
       signOut,

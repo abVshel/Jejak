@@ -38,6 +38,10 @@ import {
 import { RetroButton } from '@/components/RetroButton';
 import { RetroCard } from '@/components/RetroCard';
 import { StorageCleanupModal } from '@/components/StorageCleanupModal';
+import {
+  SPOT_CATEGORIES,
+  type SpotCategory,
+} from '@/constants/spotCategories';
 import { COLORS, FONTS, RETRO_SHADOW_OFFSET } from '@/constants/theme';
 import { useAlert } from '@/context/AlertContext';
 import { useAuth } from '@/context/AuthContext';
@@ -308,6 +312,8 @@ export default function CaptureScreen() {
   const [capturedPhoto, setCapturedPhoto] =
     useState<CameraCapturedPicture | null>(null);
   const [selectedFilter, setSelectedFilter] = useState<SpotPhotoFilter>('asli');
+  const [selectedCategory, setSelectedCategory] =
+    useState<SpotCategory | null>(null);
   const [placeName, setPlaceName] = useState('');
   const [caption, setCaption] = useState('');
   const [uploading, setUploading] = useState(false);
@@ -717,6 +723,7 @@ export default function CaptureScreen() {
     if (uploading) return;
     setCapturedPhoto(null);
     setSelectedFilter('asli');
+    setSelectedCategory(null);
     setPlaceName('');
     setCaption('');
     setFormError(null);
@@ -851,6 +858,7 @@ export default function CaptureScreen() {
         place_name: trimmedPlace,
         caption: trimmedCaption.length > 0 ? trimmedCaption : null,
         photo_url: publicUrl,
+        category: selectedCategory,
         latitude: activeCoords.latitude,
         longitude: activeCoords.longitude,
         area_name: activeArea,
@@ -871,6 +879,7 @@ export default function CaptureScreen() {
 
       setCapturedPhoto(null);
       setSelectedFilter('asli');
+      setSelectedCategory(null);
       setPlaceName('');
       setCaption('');
       setFormError(null);
@@ -1118,6 +1127,43 @@ export default function CaptureScreen() {
                     editable={!uploading}
                     style={styles.input}
                   />
+                </View>
+
+                <View style={styles.categoryRow}>
+                  {SPOT_CATEGORIES.map((category) => {
+                    const isActive = selectedCategory === category.id;
+                    return (
+                      <Pressable
+                        key={category.id}
+                        onPress={() => {
+                          if (uploading) return;
+                          void Haptics.selectionAsync().catch(() => {});
+                          setSelectedCategory((prev) =>
+                            prev === category.id ? null : category.id
+                          );
+                        }}
+                        disabled={uploading}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Kategori ${category.label}`}
+                        style={({ pressed }) => [
+                          styles.categoryPill,
+                          isActive && {
+                            backgroundColor: '#E9B84A',
+                          },
+                          pressed && !uploading && styles.categoryPillPressed,
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.categoryPillText,
+                            isActive && styles.categoryPillTextActive,
+                          ]}
+                        >
+                          {category.emoji} {category.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
                 </View>
 
                 <View style={styles.fieldGroup}>
@@ -1813,6 +1859,30 @@ const styles = StyleSheet.create({
   captionInput: {
     minHeight: 76,
     textAlignVertical: 'top',
+  },
+  categoryRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 7,
+  },
+  categoryPill: {
+    backgroundColor: COLORS.background,
+    borderWidth: 1.5,
+    borderColor: COLORS.ink,
+    borderRadius: 999,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  categoryPillPressed: {
+    opacity: 0.78,
+  },
+  categoryPillText: {
+    fontFamily: FONTS.monoBold,
+    fontSize: 11,
+    color: COLORS.inkMuted,
+  },
+  categoryPillTextActive: {
+    color: COLORS.ink,
   },
   errorBox: {
     backgroundColor: '#FBE8EA',

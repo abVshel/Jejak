@@ -1,5 +1,5 @@
 import * as Haptics from 'expo-haptics';
-import { useFocusEffect } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { SymbolView } from 'expo-symbols';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -32,11 +32,70 @@ import {
 import { StorageCleanupModal } from '@/components/StorageCleanupModal';
 import { COLORS, FONTS } from '@/constants/theme';
 import { useAlert } from '@/context/AlertContext';
-import { AVATAR_COLORS, type PartyMember, useAuth } from '@/context/AuthContext';
+import {
+  AVATAR_COLORS,
+  getActiveProfileVibe,
+  MAX_USER_PARTIES,
+  type PartyMember,
+  useAuth,
+  VIBE_STATUS_OPTIONS,
+  type VibeStatusInput,
+} from '@/context/AuthContext';
 import { extractSpotStoragePath } from '@/lib/spotStorage';
 import { supabase } from '@/lib/supabase';
 
 const DEFAULT_MAX_PARTY_MEMBERS = 5;
+
+function AvatarWithVibeBubble({
+  avatarId,
+  username,
+  fallbackColor,
+  size,
+  rounded,
+  vibeEmoji,
+  bubbleSize = 16,
+}: {
+  avatarId?: string | null;
+  username?: string | null;
+  fallbackColor?: string;
+  size: number;
+  rounded: number;
+  vibeEmoji?: string | null;
+  bubbleSize?: number;
+}) {
+  return (
+    <View style={styles.avatarVibeWrap}>
+      <RetroAvatar
+        avatarId={avatarId}
+        username={username}
+        fallbackColor={fallbackColor}
+        size={size}
+        rounded={rounded}
+      />
+      {vibeEmoji ? (
+        <View
+          style={[
+            styles.vibeCornerBubble,
+            {
+              minWidth: bubbleSize,
+              height: bubbleSize,
+              borderRadius: Math.ceil(bubbleSize / 2),
+            },
+          ]}
+        >
+          <Text
+            style={[
+              styles.vibeCornerEmoji,
+              { fontSize: Math.max(8, bubbleSize - 6) },
+            ]}
+          >
+            {vibeEmoji}
+          </Text>
+        </View>
+      ) : null}
+    </View>
+  );
+}
 
 function SpotSeparator() {
   return <View style={styles.itemSeparator} />;
@@ -49,7 +108,7 @@ async function fetchSpotsForParty(partyId: string): Promise<{
   const { data, error } = await supabase
     .from('spots')
     .select(
-      'id, party_id, user_id, place_name, caption, photo_url, latitude, longitude, area_name, created_at, profiles(username, avatar_color, avatar_url), spot_reactions(id, user_id, emoji), spot_comments(id, spot_id, user_id, content, created_at, profiles(username, avatar_color, avatar_url))'
+      'id, party_id, user_id, place_name, caption, photo_url, category, latitude, longitude, area_name, created_at, profiles(username, avatar_color, avatar_url), spot_reactions(id, user_id, emoji), spot_comments(id, spot_id, user_id, content, created_at, profiles(username, avatar_color, avatar_url))'
     )
     .eq('party_id', partyId)
     .order('created_at', { ascending: false });
@@ -62,13 +121,17 @@ async function fetchSpotsForParty(partyId: string): Promise<{
 }
 
 export default function QuestLogScreen() {
+  const router = useRouter();
   const { showAlert } = useAlert();
   const {
     user,
     profile,
     party,
+    userParties,
     partyMembers,
     refreshParty,
+    switchActiveParty,
+    updateMyVibe,
     beginSelfPartyExit,
     clearSelfPartyExit,
     signOut,
@@ -90,6 +153,10 @@ export default function QuestLogScreen() {
   const [kickingUserId, setKickingUserId] = useState<string | null>(null);
   const [partyActionLoading, setPartyActionLoading] = useState(false);
   const [cleanupModalVisible, setCleanupModalVisible] = useState(false);
+  const [vibeModalVisible, setVibeModalVisible] = useState(false);
+  const [savingVibe, setSavingVibe] = useState(false);
+  const [partySwitcherVisible, setPartySwitcherVisible] = useState(false);
+  const [switchingPartyId, setSwitchingPartyId] = useState<string | null>(null);
 
   const [editingSpot, setEditingSpot] = useState<SpotItem | null>(null);
   const [editPlaceName, setEditPlaceName] = useState('');
@@ -99,6 +166,8 @@ export default function QuestLogScreen() {
 
   const inFlightReactionsRef = useRef<Set<string>>(new Set());
   const editModalScale = useAnimatedValue(0.88);
+  const vibeModalScale = useAnimatedValue(0.9);
+  const switcherModalScale = useAnimatedValue(0.9);
 
   useEffect(() => {
     if (!editingSpot) return;
@@ -111,10 +180,34 @@ export default function QuestLogScreen() {
     }).start();
   }, [editingSpot, editModalScale]);
 
+  useEffect(() => {
+    if (!vibeModalVisible) return;
+    vibeModalScale.setValue(0.9);
+    Animated.spring(vibeModalScale, {
+      toValue: 1,
+      useNativeDriver: Platform.OS !== 'web',
+      speed: 24,
+      bounciness: 11,
+    }).start();
+  }, [vibeModalVisible, vibeModalScale]);
+
+  useEffect(() => {
+    if (!partySwitcherVisible) return;
+    switcherModalScale.setValue(0.9);
+    Animated.spring(switcherModalScale, {
+      toValue: 1,
+      useNativeDriver: Platform.OS !== 'web',
+      speed: 24,
+      bounciness: 11,
+    }).start();
+  }, [partySwitcherVisible, switcherModalScale]);
+
   useFocusEffect(
     useCallback(() => {
       if (!partyId) return;
       let cancelled = false;
+      setSelectedMemberId(null);
+      setLoadingSpots(true);
 
       void Promise.all([fetchSpotsForParty(partyId), refreshParty()]).then(
         ([result, stillInParty]) => {
@@ -882,6 +975,66 @@ export default function QuestLogScreen() {
       ? party.max_members
       : DEFAULT_MAX_PARTY_MEMBERS;
 
+  const myActiveVibe = getActiveProfileVibe(profile);
+
+  const handleOpenVibeModal = useCallback(() => {
+    void Haptics.selectionAsync().catch(() => {});
+    setVibeModalVisible(true);
+  }, []);
+
+  const handleSelectVibe = useCallback(
+    async (vibe: VibeStatusInput | null) => {
+      if (savingVibe) return;
+      setSavingVibe(true);
+      try {
+        const updated = await updateMyVibe(vibe);
+        if (updated) {
+          void Haptics.notificationAsync(
+            Haptics.NotificationFeedbackType.Success
+          ).catch(() => {});
+          setVibeModalVisible(false);
+        }
+      } finally {
+        setSavingVibe(false);
+      }
+    },
+    [savingVibe, updateMyVibe]
+  );
+
+  const handleOpenPartySwitcher = useCallback(() => {
+    void Haptics.selectionAsync().catch(() => {});
+    setPartySwitcherVisible(true);
+  }, []);
+
+  const handleSwitchParty = useCallback(
+    async (targetPartyId: string) => {
+      if (switchingPartyId || targetPartyId === partyId) {
+        if (targetPartyId === partyId) {
+          setPartySwitcherVisible(false);
+        }
+        return;
+      }
+
+      void Haptics.selectionAsync().catch(() => {});
+      setSwitchingPartyId(targetPartyId);
+      try {
+        await switchActiveParty(targetPartyId);
+        setPartySwitcherVisible(false);
+      } finally {
+        setSwitchingPartyId(null);
+      }
+    },
+    [switchingPartyId, partyId, switchActiveParty]
+  );
+
+  const handleAddOrJoinAnotherParty = useCallback(() => {
+    void Haptics.selectionAsync().catch(() => {});
+    setPartySwitcherVisible(false);
+    setTimeout(() => {
+      router.push({ pathname: '/(auth)/party', params: { mode: 'add' } });
+    }, 60);
+  }, [router]);
+
   const slots = useMemo(
     () =>
       Array.from(
@@ -904,12 +1057,40 @@ export default function QuestLogScreen() {
     <View style={styles.listHeader}>
       <RetroCard style={styles.headerCard}>
         <View style={styles.headerTopRow}>
-          <View style={styles.partyIdentity}>
+          <Pressable
+            onPress={handleOpenVibeModal}
+            accessibilityRole="button"
+            accessibilityLabel="Atur status vibe"
+            style={({ pressed }) => [pressed && styles.pressedFade]}
+          >
+            <AvatarWithVibeBubble
+              avatarId={profile?.avatar_url}
+              username={profile?.username?.trim() || 'Kamu'}
+              fallbackColor={profile?.avatar_color || COLORS.primary}
+              size={36}
+              rounded={9}
+              vibeEmoji={myActiveVibe?.emoji}
+              bubbleSize={17}
+            />
+          </Pressable>
+
+          <Pressable
+            onPress={handleOpenPartySwitcher}
+            accessibilityRole="button"
+            accessibilityLabel="Pindah party aktif"
+            style={({ pressed }) => [
+              styles.partyIdentity,
+              pressed && styles.pressedFade,
+            ]}
+          >
             <Text style={styles.eyebrow}>QUEST LOG</Text>
-            <Text style={styles.partyTitle} numberOfLines={1}>
-              {party?.name ?? 'Party Jejak'}
-            </Text>
-          </View>
+            <View style={styles.partyTitleRow}>
+              <Text style={styles.partyTitle} numberOfLines={1}>
+                {party?.name ?? 'Party Jejak'}
+              </Text>
+              <Text style={styles.partyChevron}>▾</Text>
+            </View>
+          </Pressable>
 
           <View style={styles.headerActionGroup}>
             <Pressable
@@ -1028,17 +1209,41 @@ export default function QuestLogScreen() {
                 const isSelf = member.user_id === user?.id;
                 const isMemberLeader = member.user_id === party?.created_by;
                 const isKickingThis = kickingUserId === member.user_id;
+                const memberVibe = getActiveProfileVibe(member.profile);
 
                 return (
                   <View key={member.id} style={styles.memberSlotCard}>
                     <View style={styles.memberSlotCardTop}>
-                      <RetroAvatar
-                        avatarId={member.profile?.avatar_url}
-                        username={memberName}
-                        fallbackColor={avatarColor}
-                        size={34}
-                        rounded={8}
-                      />
+                      {isSelf ? (
+                        <Pressable
+                          onPress={handleOpenVibeModal}
+                          accessibilityRole="button"
+                          accessibilityLabel="Ubah status vibe kamu"
+                          style={({ pressed }) => [
+                            pressed && styles.pressedFade,
+                          ]}
+                        >
+                          <AvatarWithVibeBubble
+                            avatarId={member.profile?.avatar_url}
+                            username={memberName}
+                            fallbackColor={avatarColor}
+                            size={34}
+                            rounded={8}
+                            vibeEmoji={memberVibe?.emoji}
+                            bubbleSize={16}
+                          />
+                        </Pressable>
+                      ) : (
+                        <AvatarWithVibeBubble
+                          avatarId={member.profile?.avatar_url}
+                          username={memberName}
+                          fallbackColor={avatarColor}
+                          size={34}
+                          rounded={8}
+                          vibeEmoji={memberVibe?.emoji}
+                          bubbleSize={16}
+                        />
+                      )}
                       {isMemberLeader ? (
                         <View style={styles.leaderTag}>
                           <Text style={styles.leaderTagText}>KETUA</Text>
@@ -1072,7 +1277,7 @@ export default function QuestLogScreen() {
                       {memberName}
                     </Text>
                     <Text style={styles.memberSlotRoleText} numberOfLines={1}>
-                      {isSelf ? 'Kamu' : 'Anggota'}
+                      {memberVibe?.text || (isSelf ? 'Kamu' : 'Anggota')}
                     </Text>
                   </View>
                 );
@@ -1159,6 +1364,7 @@ export default function QuestLogScreen() {
             member.profile?.avatar_color ||
             AVATAR_COLORS[index % AVATAR_COLORS.length];
           const isSelected = selectedMemberId === member.user_id;
+          const memberVibe = getActiveProfileVibe(member.profile);
 
           return (
             <Pressable
@@ -1169,12 +1375,14 @@ export default function QuestLogScreen() {
                 isSelected && styles.filterChipActive,
               ]}
             >
-              <RetroAvatar
+              <AvatarWithVibeBubble
                 avatarId={member.profile?.avatar_url}
                 username={memberName}
                 fallbackColor={avatarColor}
-                size={22}
+                size={24}
                 rounded={6}
+                vibeEmoji={memberVibe?.emoji}
+                bubbleSize={13}
               />
               <Text
                 style={[
@@ -1361,6 +1569,218 @@ export default function QuestLogScreen() {
         onClose={() => setCleanupModalVisible(false)}
         onCleanupSuccess={handleCleanupSuccess}
       />
+
+      <Modal
+        visible={vibeModalVisible}
+        transparent
+        animationType="fade"
+        statusBarTranslucent
+        onRequestClose={() => {
+          if (!savingVibe) setVibeModalVisible(false);
+        }}
+      >
+        <View style={styles.editModalBackdrop}>
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            disabled={savingVibe}
+            onPress={() => setVibeModalVisible(false)}
+          />
+          <Animated.View
+            style={[
+              styles.editModalWrapper,
+              { transform: [{ scale: vibeModalScale }] },
+            ]}
+          >
+            <View pointerEvents="none" style={styles.editModalShadow} />
+            <View style={styles.editModalCard}>
+              <View style={styles.modalHeaderRow}>
+                <View style={styles.modalTitleGroup}>
+                  <Text style={styles.editModalTitle}>STATUS VIBE</Text>
+                  <View style={styles.vibeDurationPill}>
+                    <Text style={styles.vibeDurationText}>4 JAM</Text>
+                  </View>
+                </View>
+
+                <Pressable
+                  onPress={() => setVibeModalVisible(false)}
+                  disabled={savingVibe}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel="Tutup status vibe"
+                  style={({ pressed }) => [
+                    styles.modalCloseButton,
+                    pressed && styles.pressedFade,
+                  ]}
+                >
+                  <Text style={styles.modalCloseText}>✕</Text>
+                </Pressable>
+              </View>
+
+              <Text style={styles.modalSubtext}>
+                Kasih tahu gengmu aktivitasmu selama 4 jam ke depan.
+              </Text>
+
+              <View style={styles.vibeOptionList}>
+                {VIBE_STATUS_OPTIONS.map((option) => {
+                  const isActive =
+                    myActiveVibe?.emoji === option.emoji &&
+                    myActiveVibe?.text === option.text;
+
+                  return (
+                    <Pressable
+                      key={option.text}
+                      onPress={() => void handleSelectVibe(option)}
+                      disabled={savingVibe}
+                      accessibilityRole="button"
+                      accessibilityLabel={`${option.emoji} ${option.text}`}
+                      style={({ pressed }) => [
+                        styles.vibeOptionRow,
+                        isActive && styles.vibeOptionRowActive,
+                        pressed && !savingVibe && styles.pressedFade,
+                      ]}
+                    >
+                      <Text style={styles.vibeOptionEmoji}>{option.emoji}</Text>
+                      <Text style={styles.vibeOptionText}>{option.text}</Text>
+                      {isActive ? (
+                        <Text style={styles.vibeActiveBadge}>AKTIF</Text>
+                      ) : null}
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <RetroButton
+                title="Hapus Status"
+                onPress={() => void handleSelectVibe(null)}
+                disabled={savingVibe || !myActiveVibe}
+                loading={savingVibe}
+                size="sm"
+                variant="surface"
+              />
+            </View>
+          </Animated.View>
+        </View>
+      </Modal>
+
+      <Modal
+        visible={partySwitcherVisible}
+        transparent
+        animationType="fade"
+        statusBarTranslucent
+        onRequestClose={() => {
+          if (!switchingPartyId) setPartySwitcherVisible(false);
+        }}
+      >
+        <View style={styles.editModalBackdrop}>
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            disabled={Boolean(switchingPartyId)}
+            onPress={() => setPartySwitcherVisible(false)}
+          />
+          <Animated.View
+            style={[
+              styles.editModalWrapper,
+              { transform: [{ scale: switcherModalScale }] },
+            ]}
+          >
+            <View pointerEvents="none" style={styles.editModalShadow} />
+            <View style={styles.editModalCard}>
+              <View style={styles.modalHeaderRow}>
+                <View style={styles.modalTitleGroup}>
+                  <Text style={styles.editModalTitle}>PINDAH PARTY</Text>
+                  <View style={styles.vibeDurationPill}>
+                    <Text style={styles.vibeDurationText}>
+                      {userParties.length}/{MAX_USER_PARTIES}
+                    </Text>
+                  </View>
+                </View>
+
+                <Pressable
+                  onPress={() => setPartySwitcherVisible(false)}
+                  disabled={Boolean(switchingPartyId)}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel="Tutup pindah party"
+                  style={({ pressed }) => [
+                    styles.modalCloseButton,
+                    pressed && styles.pressedFade,
+                  ]}
+                >
+                  <Text style={styles.modalCloseText}>✕</Text>
+                </Pressable>
+              </View>
+
+              <View style={styles.switcherList}>
+                {userParties.map((item) => {
+                  const isCurrent = item.id === partyId;
+                  const isOwnParty = item.created_by === user?.id;
+                  const isSwitchingThis = switchingPartyId === item.id;
+
+                  return (
+                    <Pressable
+                      key={item.id}
+                      onPress={() => void handleSwitchParty(item.id)}
+                      disabled={Boolean(switchingPartyId)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Pilih party ${item.name}`}
+                      style={({ pressed }) => [
+                        styles.switcherRow,
+                        isCurrent && styles.switcherRowActive,
+                        pressed && !switchingPartyId && styles.pressedFade,
+                      ]}
+                    >
+                      <View style={styles.switcherMeta}>
+                        <View style={styles.switcherNameRow}>
+                          <Text
+                            style={styles.switcherPartyName}
+                            numberOfLines={1}
+                          >
+                            {item.name}
+                          </Text>
+                          {isOwnParty ? (
+                            <View style={styles.leaderTag}>
+                              <Text style={styles.leaderTagText}>KETUA</Text>
+                            </View>
+                          ) : null}
+                        </View>
+                        <Text style={styles.switcherSubtext}>
+                          Kode: {item.invite_code} • Maks. {item.max_members}{' '}
+                          orang
+                        </Text>
+                      </View>
+
+                      {isSwitchingThis ? (
+                        <ActivityIndicator size="small" color={COLORS.ink} />
+                      ) : isCurrent ? (
+                        <View style={styles.switcherActiveTag}>
+                          <Text style={styles.switcherActiveTagText}>
+                            AKTIF
+                          </Text>
+                        </View>
+                      ) : null}
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              {userParties.length < MAX_USER_PARTIES ? (
+                <RetroButton
+                  title="+ GABUNG / BUAT PARTY BARU"
+                  onPress={handleAddOrJoinAnotherParty}
+                  disabled={Boolean(switchingPartyId)}
+                  size="sm"
+                  variant="gold"
+                />
+              ) : (
+                <Text style={styles.switcherLimitNote}>
+                  Kamu sudah mencapai batas maksimal {MAX_USER_PARTIES} party
+                  aktif.
+                </Text>
+              )}
+            </View>
+          </Animated.View>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -1391,11 +1811,17 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 10,
+    gap: 9,
   },
   partyIdentity: {
     flex: 1,
+    minWidth: 0,
     gap: 2,
+  },
+  partyTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
   },
   eyebrow: {
     fontFamily: FONTS.pixel,
@@ -1405,10 +1831,33 @@ const styles = StyleSheet.create({
     includeFontPadding: false,
   },
   partyTitle: {
+    flexShrink: 1,
     fontFamily: FONTS.pixelBold,
-    fontSize: 20,
+    fontSize: 18,
     color: COLORS.ink,
     includeFontPadding: false,
+  },
+  partyChevron: {
+    fontSize: 14,
+    color: COLORS.ink,
+    lineHeight: 18,
+  },
+  avatarVibeWrap: {
+    position: 'relative',
+  },
+  vibeCornerBubble: {
+    position: 'absolute',
+    right: -3,
+    bottom: -3,
+    paddingHorizontal: 2,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1.5,
+    borderColor: COLORS.ink,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  vibeCornerEmoji: {
+    lineHeight: 12,
   },
   headerActionGroup: {
     flexDirection: 'row',
@@ -1768,5 +2217,145 @@ const styles = StyleSheet.create({
   },
   editModalButton: {
     flex: 1,
+  },
+  modalHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  modalTitleGroup: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
+  vibeDurationPill: {
+    backgroundColor: COLORS.secondary,
+    borderWidth: 1.5,
+    borderColor: COLORS.ink,
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  vibeDurationText: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 8.5,
+    color: COLORS.surface,
+    includeFontPadding: false,
+  },
+  modalCloseButton: {
+    width: 28,
+    height: 28,
+    borderRadius: 8,
+    backgroundColor: COLORS.surfaceMuted,
+    borderWidth: 1.5,
+    borderColor: COLORS.ink,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  modalCloseText: {
+    fontFamily: FONTS.monoBold,
+    fontSize: 13,
+    color: COLORS.ink,
+  },
+  modalSubtext: {
+    fontFamily: FONTS.mono,
+    fontSize: 11.5,
+    lineHeight: 16,
+    color: COLORS.inkMuted,
+  },
+  vibeOptionList: {
+    gap: 7,
+  },
+  vibeOptionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: COLORS.surface,
+    borderWidth: 2,
+    borderColor: COLORS.ink,
+    borderRadius: 11,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  vibeOptionRowActive: {
+    backgroundColor: '#E9B84A',
+  },
+  vibeOptionEmoji: {
+    fontSize: 17,
+  },
+  vibeOptionText: {
+    flex: 1,
+    fontFamily: FONTS.monoBold,
+    fontSize: 13,
+    color: COLORS.ink,
+  },
+  vibeActiveBadge: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 9,
+    color: COLORS.ink,
+    includeFontPadding: false,
+  },
+  switcherList: {
+    gap: 8,
+  },
+  switcherRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    backgroundColor: COLORS.surface,
+    borderWidth: 2,
+    borderColor: COLORS.ink,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  switcherRowActive: {
+    backgroundColor: '#FAF0C8',
+  },
+  switcherMeta: {
+    flex: 1,
+    minWidth: 0,
+    gap: 3,
+  },
+  switcherNameRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  switcherPartyName: {
+    flexShrink: 1,
+    fontFamily: FONTS.pixelBold,
+    fontSize: 13,
+    color: COLORS.ink,
+    includeFontPadding: false,
+  },
+  switcherSubtext: {
+    fontFamily: FONTS.mono,
+    fontSize: 11,
+    color: COLORS.inkMuted,
+  },
+  switcherActiveTag: {
+    backgroundColor: '#E9B84A',
+    borderWidth: 1.5,
+    borderColor: COLORS.ink,
+    borderRadius: 6,
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+  },
+  switcherActiveTagText: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 9,
+    color: COLORS.ink,
+    includeFontPadding: false,
+  },
+  switcherLimitNote: {
+    fontFamily: FONTS.mono,
+    fontSize: 11,
+    lineHeight: 16,
+    color: COLORS.inkMuted,
+    textAlign: 'center',
   },
 });
