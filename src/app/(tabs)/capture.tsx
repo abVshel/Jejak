@@ -37,9 +37,15 @@ import {
 } from '@/components/FilteredSpotImage';
 import { RetroButton } from '@/components/RetroButton';
 import { RetroCard } from '@/components/RetroCard';
+import { StorageCleanupModal } from '@/components/StorageCleanupModal';
 import { COLORS, FONTS, RETRO_SHADOW_OFFSET } from '@/constants/theme';
 import { useAlert } from '@/context/AlertContext';
 import { useAuth } from '@/context/AuthContext';
+import {
+  fetchGlobalSpotCount,
+  GLOBAL_SPOT_LIMIT_THRESHOLD,
+  GLOBAL_SPOT_WARNING_THRESHOLD,
+} from '@/lib/spotStorage';
 import { supabase } from '@/lib/supabase';
 
 interface Coordinates {
@@ -311,6 +317,18 @@ export default function CaptureScreen() {
   const [areaName, setAreaName] = useState<string>('Mencari lokasi...');
   const [loadingLocation, setLoadingLocation] = useState(false);
 
+  const [globalSpotCount, setGlobalSpotCount] = useState<number | null>(null);
+  const [cleanupModalVisible, setCleanupModalVisible] = useState(false);
+  const alertedQuotaTierRef = useRef<'none' | 'warning' | 'full'>('none');
+
+  const isLeader = Boolean(party && user && party.created_by === user.id);
+  const isStorageWarning =
+    globalSpotCount !== null &&
+    globalSpotCount >= GLOBAL_SPOT_WARNING_THRESHOLD;
+  const isStorageFull =
+    globalSpotCount !== null &&
+    globalSpotCount >= GLOBAL_SPOT_LIMIT_THRESHOLD;
+
   const recOpacity = useAnimatedValue(1);
   const flipValue = useAnimatedValue(0);
   const polaroidScale = useAnimatedValue(0.92);
@@ -353,15 +371,121 @@ export default function CaptureScreen() {
     });
   };
 
+  const presentQuotaAlert = useCallback(
+    (tier: 'warning' | 'full') => {
+      const title =
+        tier === 'full' ? 'Penyimpanan Penuh' : 'Penyimpanan Hampir Penuh';
+
+      if (isLeader) {
+        const leaderMessage =
+          tier === 'full'
+            ? 'Penyimpanan penuh! Hapus beberapa foto lama agar bisa lanjut berbagi momen.'
+            : 'Penyimpanan hampir penuh! Hapus beberapa foto lama agar bisa lanjut berbagi momen.';
+
+        showAlert({
+          title,
+          message: leaderMessage,
+          buttons: [
+            { text: 'NANTI', style: 'cancel' },
+            {
+              text: 'KELOLA FOTO',
+              onPress: () => {
+                setTimeout(() => setCleanupModalVisible(true), 80);
+              },
+            },
+          ],
+        });
+        return;
+      }
+
+      const memberMessage =
+        tier === 'full'
+          ? 'Penyimpanan penuh. Minta ketua party membersihkan foto lama agar ruang tetap lega.'
+          : 'Penyimpanan hampir penuh. Minta ketua party membersihkan foto lama agar ruang tetap lega.';
+
+      showAlert({
+        title,
+        message: memberMessage,
+      });
+    },
+    [isLeader, showAlert]
+  );
+
+  const refreshStorageQuota = useCallback(
+    async (showAlertOnThreshold: boolean): Promise<number | null> => {
+      const count = await fetchGlobalSpotCount();
+      setGlobalSpotCount(count);
+
+      if (count === null) {
+        return null;
+      }
+
+      const tier: 'none' | 'warning' | 'full' =
+        count >= GLOBAL_SPOT_LIMIT_THRESHOLD
+          ? 'full'
+          : count >= GLOBAL_SPOT_WARNING_THRESHOLD
+            ? 'warning'
+            : 'none';
+
+      if (tier === 'none') {
+        alertedQuotaTierRef.current = 'none';
+        return count;
+      }
+
+      if (
+        showAlertOnThreshold &&
+        alertedQuotaTierRef.current !== tier
+      ) {
+        alertedQuotaTierRef.current = tier;
+        void Haptics.notificationAsync(
+          Haptics.NotificationFeedbackType.Warning
+        ).catch(() => {});
+        presentQuotaAlert(tier);
+      }
+
+      return count;
+    },
+    [presentQuotaAlert]
+  );
+
   useFocusEffect(
     useCallback(() => {
+      let active = true;
       setIsScreenFocused(true);
       setCameraError(null);
+
+      void fetchGlobalSpotCount().then((count) => {
+        if (!active) return;
+        setGlobalSpotCount(count);
+        if (count === null) return;
+
+        const tier: 'none' | 'warning' | 'full' =
+          count >= GLOBAL_SPOT_LIMIT_THRESHOLD
+            ? 'full'
+            : count >= GLOBAL_SPOT_WARNING_THRESHOLD
+              ? 'warning'
+              : 'none';
+
+        if (tier === 'none') {
+          alertedQuotaTierRef.current = 'none';
+          return;
+        }
+
+        if (alertedQuotaTierRef.current !== tier) {
+          alertedQuotaTierRef.current = tier;
+          void Haptics.notificationAsync(
+            Haptics.NotificationFeedbackType.Warning
+          ).catch(() => {});
+          presentQuotaAlert(tier);
+        }
+      });
+
       return () => {
+        active = false;
         setIsScreenFocused(false);
         setCameraReady(false);
       };
-    }, [])
+    }, [presentQuotaAlert])
   );
 
   const requestLocationUpdate = useCallback(
@@ -625,6 +749,23 @@ export default function CaptureScreen() {
     setUploading(true);
 
     try {
+      const latestGlobalCount = await refreshStorageQuota(false);
+      if (
+        latestGlobalCount !== null &&
+        latestGlobalCount >= GLOBAL_SPOT_LIMIT_THRESHOLD
+      ) {
+        const fullMessage = isLeader
+          ? 'Penyimpanan penuh! Hapus beberapa foto lama agar bisa lanjut berbagi momen.'
+          : 'Penyimpanan penuh. Minta ketua party membersihkan foto lama agar ruang tetap lega.';
+
+        setFormError(fullMessage);
+        void Haptics.notificationAsync(
+          Haptics.NotificationFeedbackType.Error
+        ).catch(() => {});
+        presentQuotaAlert('full');
+        return;
+      }
+
       let activeCoords = coords;
       let activeArea = areaName;
 
@@ -794,6 +935,66 @@ export default function CaptureScreen() {
     );
   }
 
+  const quotaMessage = isStorageFull
+    ? isLeader
+      ? 'Penyimpanan penuh! Hapus beberapa foto lama agar bisa lanjut berbagi momen.'
+      : 'Penyimpanan penuh. Minta ketua party membersihkan foto lama agar ruang tetap lega.'
+    : isLeader
+      ? 'Penyimpanan hampir penuh! Hapus beberapa foto lama agar bisa lanjut berbagi momen.'
+      : 'Penyimpanan hampir penuh. Minta ketua party membersihkan foto lama agar ruang tetap lega.';
+
+  const quotaBanner = isStorageWarning ? (
+    <View
+      style={[
+        styles.quotaBanner,
+        isStorageFull && styles.quotaBannerFull,
+      ]}
+    >
+      <View style={styles.quotaBannerTop}>
+        <Text style={styles.quotaBannerTitle}>
+          {isStorageFull ? 'PENYIMPANAN PENUH' : 'PENYIMPANAN HAMPIR PENUH'}
+        </Text>
+        <Text style={styles.quotaBannerCount}>
+          {globalSpotCount}/{GLOBAL_SPOT_LIMIT_THRESHOLD}
+        </Text>
+      </View>
+
+      <Text style={styles.quotaBannerText}>{quotaMessage}</Text>
+
+      {isLeader ? (
+        <Pressable
+          onPress={() => {
+            void Haptics.selectionAsync().catch(() => {});
+            setCleanupModalVisible(true);
+          }}
+          disabled={uploading}
+          accessibilityRole="button"
+          accessibilityLabel="Kelola foto party"
+          style={({ pressed }) => [
+            styles.quotaManageButton,
+            pressed && !uploading && styles.quotaManageButtonPressed,
+          ]}
+        >
+          <Text style={styles.quotaManageButtonText}>KELOLA FOTO</Text>
+        </Pressable>
+      ) : null}
+    </View>
+  ) : null;
+
+  const cleanupModal = (
+    <StorageCleanupModal
+      visible={cleanupModalVisible}
+      partyId={party?.id ?? null}
+      partyName={party?.name}
+      onClose={() => setCleanupModalVisible(false)}
+      onCleanupSuccess={async () => {
+        alertedQuotaTierRef.current = 'none';
+        setFormError(null);
+        await refreshStorageQuota(false);
+      }}
+    />
+  );
+
   if (capturedPhoto) {
     return (
       <SafeAreaView edges={['top', 'left', 'right']} style={styles.safeArea}>
@@ -934,6 +1135,8 @@ export default function CaptureScreen() {
                   />
                 </View>
 
+                {quotaBanner}
+
                 {formError ? (
                   <View style={styles.errorBox}>
                     <Text style={styles.errorText}>{formError}</Text>
@@ -949,10 +1152,11 @@ export default function CaptureScreen() {
                     style={styles.retakeButton}
                   />
                   <RetroButton
-                    title="SIMPAN"
+                    title={isStorageFull ? 'PENUH' : 'SIMPAN'}
                     onPress={handleSaveSpot}
                     variant="secondary"
                     loading={uploading}
+                    disabled={uploading || isStorageFull}
                     style={styles.saveButton}
                   />
                 </View>
@@ -960,6 +1164,7 @@ export default function CaptureScreen() {
             </RetroCard>
           </ScrollView>
         </KeyboardAvoidingView>
+        {cleanupModal}
       </SafeAreaView>
     );
   }
@@ -971,6 +1176,8 @@ export default function CaptureScreen() {
           <Text style={styles.eyebrow}>KAMERA INSTAN</Text>
           <Text style={styles.screenTitle}>JEPRET SPOT</Text>
         </View>
+
+        {quotaBanner}
 
         <View style={styles.viewfinderWrapper}>
           <View pointerEvents="none" style={styles.viewfinderShadow} />
@@ -1150,6 +1357,7 @@ export default function CaptureScreen() {
           ) : null}
         </View>
       </View>
+      {cleanupModal}
     </SafeAreaView>
   );
 }
@@ -1630,5 +1838,59 @@ const styles = StyleSheet.create({
   },
   saveButton: {
     flex: 1.4,
+  },
+  quotaBanner: {
+    backgroundColor: '#FAF0C8',
+    borderWidth: 2,
+    borderColor: COLORS.ink,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    gap: 6,
+  },
+  quotaBannerFull: {
+    backgroundColor: '#FBE8EA',
+    borderColor: COLORS.danger,
+  },
+  quotaBannerTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  quotaBannerTitle: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 10.5,
+    color: COLORS.ink,
+    includeFontPadding: false,
+  },
+  quotaBannerCount: {
+    fontFamily: FONTS.monoBold,
+    fontSize: 11,
+    color: COLORS.inkMuted,
+  },
+  quotaBannerText: {
+    fontFamily: FONTS.mono,
+    fontSize: 11.5,
+    lineHeight: 16,
+    color: COLORS.ink,
+  },
+  quotaManageButton: {
+    alignSelf: 'flex-start',
+    backgroundColor: '#E9B84A',
+    borderWidth: 1.5,
+    borderColor: COLORS.ink,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  quotaManageButtonPressed: {
+    opacity: 0.78,
+  },
+  quotaManageButtonText: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 10,
+    color: COLORS.ink,
+    includeFontPadding: false,
   },
 });

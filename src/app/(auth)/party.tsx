@@ -1,8 +1,10 @@
+import * as Haptics from 'expo-haptics';
 import { useRouter } from 'expo-router';
 import { useState } from 'react';
 import {
   KeyboardAvoidingView,
   Platform,
+  Pressable,
   ScrollView,
   StyleSheet,
   Text,
@@ -14,11 +16,23 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { RetroButton } from '@/components/RetroButton';
 import { RetroCard } from '@/components/RetroCard';
 import { COLORS, FONTS } from '@/constants/theme';
-import { useAuth } from '@/context/AuthContext';
+import { useAlert } from '@/context/AlertContext';
+import { type PartyCapacityTier, useAuth } from '@/context/AuthContext';
 import { supabase } from '@/lib/supabase';
 
-const MAX_PARTY_MEMBERS = 5;
+const DEFAULT_MAX_MEMBERS: PartyCapacityTier = 5;
 const INVITE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+const PARTY_CAPACITY_TIERS: readonly {
+  value: PartyCapacityTier;
+  name: string;
+  desc: string;
+}[] = [
+  { value: 2, name: 'Duo', desc: 'Pasangan / Bestie' },
+  { value: 5, name: 'Geng', desc: 'Lingkar Kecil' },
+  { value: 10, name: 'Squad', desc: 'Tongkrongan' },
+  { value: 20, name: 'Rombongan', desc: 'Trip / Kelas' },
+];
 
 function generateInviteCode(length = 6): string {
   let code = '';
@@ -31,9 +45,13 @@ function generateInviteCode(length = 6): string {
 
 export default function PartyScreen() {
   const router = useRouter();
+  const { showAlert } = useAlert();
   const { user, profile, refreshParty, signOut } = useAuth();
 
   const [partyName, setPartyName] = useState('');
+  const [selectedTier, setSelectedTier] = useState<PartyCapacityTier>(
+    DEFAULT_MAX_MEMBERS
+  );
   const [inviteCode, setInviteCode] = useState('');
   const [isCodeFocused, setIsCodeFocused] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -69,6 +87,7 @@ export default function PartyScreen() {
           .insert({
             name: trimmedName,
             invite_code: code,
+            max_members: selectedTier,
             created_by: user.id,
           })
           .select('id')
@@ -128,7 +147,7 @@ export default function PartyScreen() {
     try {
       const { data: targetParty, error: lookupError } = await supabase
         .from('parties')
-        .select('id, name')
+        .select('id, name, max_members')
         .eq('invite_code', normalizedCode)
         .maybeSingle();
 
@@ -142,6 +161,12 @@ export default function PartyScreen() {
         return;
       }
 
+      const maxCapacity =
+        typeof targetParty.max_members === 'number' &&
+        targetParty.max_members > 0
+          ? targetParty.max_members
+          : DEFAULT_MAX_MEMBERS;
+
       const { count, error: countError } = await supabase
         .from('party_members')
         .select('id', { count: 'exact', head: true })
@@ -152,8 +177,15 @@ export default function PartyScreen() {
         return;
       }
 
-      if ((count ?? 0) >= MAX_PARTY_MEMBERS) {
-        setJoinError('Party ini sudah penuh (maksimal 5 orang).');
+      const currentCount = count ?? 0;
+      if (currentCount >= maxCapacity) {
+        void Haptics.notificationAsync(
+          Haptics.NotificationFeedbackType.Warning
+        ).catch(() => {});
+        showAlert({
+          title: 'Party Penuh',
+          message: `Kapasitas party ini (${currentCount}/${maxCapacity} anggota) sudah terisi penuh.`,
+        });
         return;
       }
 
@@ -172,8 +204,18 @@ export default function PartyScreen() {
         }
 
         const msg = insertError.message.toLowerCase();
-        if (msg.includes('penuh') || msg.includes('full') || msg.includes('5')) {
-          setJoinError('Party ini sudah penuh (maksimal 5 orang).');
+        if (
+          msg.includes('penuh') ||
+          msg.includes('full') ||
+          msg.includes('max')
+        ) {
+          void Haptics.notificationAsync(
+            Haptics.NotificationFeedbackType.Warning
+          ).catch(() => {});
+          showAlert({
+            title: 'Party Penuh',
+            message: `Kapasitas party ini (${maxCapacity}/${maxCapacity} anggota) sudah terisi penuh.`,
+          });
         } else {
           setJoinError('Gagal bergabung ke party. Coba lagi sebentar ya.');
         }
@@ -199,6 +241,12 @@ export default function PartyScreen() {
     }
   };
 
+  const handleSelectTier = (tier: PartyCapacityTier) => {
+    if (isBusy || selectedTier === tier) return;
+    void Haptics.selectionAsync().catch(() => {});
+    setSelectedTier(tier);
+  };
+
   return (
     <SafeAreaView style={styles.safeArea}>
       <KeyboardAvoidingView
@@ -213,7 +261,7 @@ export default function PartyScreen() {
           <View style={styles.headerBlock}>
             <Text style={styles.greeting}>HALO, {displayName.toUpperCase()}!</Text>
             <Text style={styles.subtitle}>
-              Buat geng baru atau gabung ke party teman (2–5 orang) untuk mulai
+              Buat geng baru (2–20 orang) atau gabung ke party teman untuk mulai
               menyimpan jejak bareng.
             </Text>
           </View>
@@ -227,7 +275,7 @@ export default function PartyScreen() {
                 </View>
               </View>
               <Text style={styles.cardHint}>
-                Kasih nama seru buat geng kamu dan dapatkan kode undangan unik.
+                Kasih nama seru buat geng kamu dan pilih kapasitas anggotanya.
               </Text>
 
               <TextInput
@@ -239,6 +287,49 @@ export default function PartyScreen() {
                 editable={!isBusy}
                 style={styles.input}
               />
+
+              <View style={styles.tierSection}>
+                <Text style={styles.tierHeading}>KAPASITAS ANGGOTA</Text>
+                <View style={styles.tierRow}>
+                  {PARTY_CAPACITY_TIERS.map((tier) => {
+                    const isSelected = selectedTier === tier.value;
+                    return (
+                      <Pressable
+                        key={tier.value}
+                        onPress={() => handleSelectTier(tier.value)}
+                        disabled={isBusy}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Pilih kapasitas ${tier.value} orang (${tier.name})`}
+                        style={({ pressed }) => [
+                          styles.tierCard,
+                          isSelected && styles.tierCardActive,
+                          pressed && !isBusy && styles.tierCardPressed,
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.tierCount,
+                            isSelected && styles.tierCountActive,
+                          ]}
+                        >
+                          {tier.value}
+                        </Text>
+                        <Text
+                          style={styles.tierName}
+                          numberOfLines={1}
+                          adjustsFontSizeToFit
+                          minimumFontScale={0.72}
+                        >
+                          {tier.name}
+                        </Text>
+                        <Text style={styles.tierDesc} numberOfLines={2}>
+                          {tier.desc}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </View>
 
               {createError ? (
                 <View style={styles.errorBox}>
@@ -434,5 +525,59 @@ const styles = StyleSheet.create({
   },
   signOutButton: {
     marginTop: 4,
+  },
+  tierSection: {
+    gap: 6,
+  },
+  tierHeading: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 10,
+    color: COLORS.ink,
+    letterSpacing: 0.6,
+    includeFontPadding: false,
+  },
+  tierRow: {
+    flexDirection: 'row',
+    gap: 6,
+  },
+  tierCard: {
+    flex: 1,
+    backgroundColor: COLORS.background,
+    borderWidth: 2,
+    borderColor: COLORS.ink,
+    borderRadius: 10,
+    paddingVertical: 8,
+    paddingHorizontal: 4,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 2,
+  },
+  tierCardActive: {
+    backgroundColor: '#E9B84A',
+  },
+  tierCardPressed: {
+    opacity: 0.8,
+  },
+  tierCount: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 17,
+    color: COLORS.primary,
+    includeFontPadding: false,
+  },
+  tierCountActive: {
+    color: COLORS.ink,
+  },
+  tierName: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 9,
+    color: COLORS.ink,
+    includeFontPadding: false,
+  },
+  tierDesc: {
+    fontFamily: FONTS.mono,
+    fontSize: 8.5,
+    lineHeight: 11,
+    color: COLORS.inkMuted,
+    textAlign: 'center',
   },
 });

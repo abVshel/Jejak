@@ -29,10 +29,13 @@ export interface Profile {
   created_at: string;
 }
 
+export type PartyCapacityTier = 2 | 5 | 10 | 20;
+
 export interface Party {
   id: string;
   name: string;
   invite_code: string;
+  max_members: number;
   created_by: string;
   created_at: string;
 }
@@ -145,7 +148,7 @@ async function fetchPartyForUser(userId: string): Promise<FetchPartyResult> {
 
   const { data: partyRow, error: partyError } = await supabase
     .from('parties')
-    .select('id, name, invite_code, created_by, created_at')
+    .select('id, name, invite_code, max_members, created_by, created_at')
     .eq('id', membership.party_id)
     .maybeSingle();
 
@@ -156,6 +159,14 @@ async function fetchPartyForUser(userId: string): Promise<FetchPartyResult> {
   if (!partyRow) {
     return { status: 'none' };
   }
+
+  const normalizedParty: Party = {
+    ...(partyRow as Party),
+    max_members:
+      typeof partyRow.max_members === 'number' && partyRow.max_members > 0
+        ? partyRow.max_members
+        : 5,
+  };
 
   const { data: rawMembers } = await supabase
     .from('party_members')
@@ -190,7 +201,7 @@ async function fetchPartyForUser(userId: string): Promise<FetchPartyResult> {
 
   return {
     status: 'ok',
-    party: partyRow as Party,
+    party: normalizedParty,
     members,
   };
 }

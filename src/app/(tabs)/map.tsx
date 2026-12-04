@@ -13,13 +13,17 @@ import {
 import {
   ActivityIndicator,
   Animated,
+  FlatList,
   Linking,
   Platform,
   Pressable,
   StyleSheet,
   Text,
   useAnimatedValue,
+  useWindowDimensions,
   View,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
@@ -60,6 +64,13 @@ interface InitialMapConfig extends Coordinates {
   zoom: number;
 }
 
+interface SpotCluster {
+  id: string;
+  latitude: number;
+  longitude: number;
+  spots: MapSpotItem[];
+}
+
 interface LeafletWebViewHandle {
   injectJavaScript: (script: string) => void;
 }
@@ -78,6 +89,63 @@ const DEFAULT_MALANG_CENTER: Coordinates = {
 const INITIAL_SPOT_ZOOM = 15;
 const DEFAULT_CITY_ZOOM = 13;
 const FOCUSED_ZOOM = 16;
+const CLUSTER_RADIUS_METERS = 35;
+const EARTH_RADIUS_METERS = 6_371_000;
+
+function toRadians(degrees: number): number {
+  return (degrees * Math.PI) / 180;
+}
+
+function getHaversineDistanceMeters(a: Coordinates, b: Coordinates): number {
+  const dLat = toRadians(b.latitude - a.latitude);
+  const dLon = toRadians(b.longitude - a.longitude);
+  const lat1 = toRadians(a.latitude);
+  const lat2 = toRadians(b.latitude);
+
+  const sinDLat = Math.sin(dLat / 2);
+  const sinDLon = Math.sin(dLon / 2);
+
+  const h =
+    sinDLat * sinDLat +
+    Math.cos(lat1) * Math.cos(lat2) * sinDLon * sinDLon;
+
+  return 2 * EARTH_RADIUS_METERS * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+/**
+ * Groups nearby spots within 35 meters using Haversine distance, anchored at
+ * the newest spot's coordinates in each cluster.
+ */
+function groupSpotsIntoClusters(spots: MapSpotItem[]): SpotCluster[] {
+  if (spots.length === 0) return [];
+
+  const newestFirst = [...spots].sort(
+    (a, b) =>
+      new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+  );
+
+  const clusters: SpotCluster[] = [];
+
+  for (const spot of newestFirst) {
+    const matchingCluster = clusters.find(
+      (cluster) =>
+        getHaversineDistanceMeters(cluster, spot) < CLUSTER_RADIUS_METERS
+    );
+
+    if (matchingCluster) {
+      matchingCluster.spots.push(spot);
+    } else {
+      clusters.push({
+        id: spot.id,
+        latitude: spot.latitude,
+        longitude: spot.longitude,
+        spots: [spot],
+      });
+    }
+  }
+
+  return clusters;
+}
 
 function getSpotAuthor(spot: MapSpotItem): MapSpotProfile | null {
   if (!spot.profiles) return null;
@@ -168,7 +236,7 @@ function buildLeafletMapHtml(config: InitialMapConfig): string {
       border: 2px solid ${COLORS.ink};
       border-radius: 9px;
       box-shadow: 2px 2px 0 ${COLORS.ink};
-      max-width: 138px;
+      max-width: 168px;
       transition: transform 0.14s ease;
     }
     .jejak-pin--selected {
@@ -187,6 +255,8 @@ function buildLeafletMapHtml(config: InitialMapConfig): string {
       background: ${COLORS.gold};
     }
     .jejak-pin-label {
+      flex-shrink: 1;
+      min-width: 0;
       font-size: 11px;
       font-weight: 800;
       letter-spacing: 0.3px;
@@ -195,6 +265,17 @@ function buildLeafletMapHtml(config: InitialMapConfig): string {
       overflow: hidden;
       text-overflow: ellipsis;
       text-transform: uppercase;
+    }
+    .jejak-pin-badge {
+      flex-shrink: 0;
+      background: #E9B84A;
+      color: ${COLORS.ink};
+      border: 1.5px solid ${COLORS.ink};
+      border-radius: 5px;
+      padding: 1px 4px;
+      font-size: 9.5px;
+      font-weight: 900;
+      line-height: 1.1;
     }
     .jejak-pin-stem {
       width: 9px;
@@ -329,12 +410,17 @@ function buildLeafletMapHtml(config: InitialMapConfig): string {
             var bg = safeColor(spot.color);
             var fg = textColorForBg(bg);
             var isSelected = spot.id === selectedId;
+            var count = typeof spot.count === 'number' && spot.count > 1 ? spot.count : 1;
+            var countBadgeHtml = count > 1
+              ? '<span class="jejak-pin-badge">\u00D7' + count + '</span>'
+              : '';
 
             var iconHtml =
               '<div class="jejak-marker-anchor">' +
                 '<div class="jejak-pin' + (isSelected ? ' jejak-pin--selected' : '') + '" style="background:' + bg + ';color:' + fg + ';">' +
                   '<span class="jejak-pin-dot"></span>' +
                   '<span class="jejak-pin-label">' + escapeHtml(spot.placeName) + '</span>' +
+                  countBadgeHtml +
                 '</div>' +
                 '<div class="jejak-pin-stem" style="background:' + bg + ';"></div>' +
               '</div>';
@@ -490,19 +576,27 @@ async function fetchUserCoordinates(
 
 export default function MapScreen() {
   const insets = useSafeAreaInsets();
+  const { width: windowWidth } = useWindowDimensions();
   const router = useRouter();
   const { showAlert } = useAlert();
   const { party } = useAuth();
   const partyId = party?.id ?? null;
 
   const webViewRef = useRef<LeafletWebViewHandle | null>(null);
+  const carouselRef = useRef<FlatList<MapSpotItem> | null>(null);
   const lastLatestSpotIdRef = useRef<string | null>(null);
 
   const [spots, setSpots] = useState<MapSpotItem[]>([]);
   const [initialMapConfig, setInitialMapConfig] =
     useState<InitialMapConfig | null>(null);
   const [isMapReady, setIsMapReady] = useState(false);
-  const [selectedSpot, setSelectedSpot] = useState<MapSpotItem | null>(null);
+  const [selectedClusterId, setSelectedClusterId] = useState<string | null>(
+    null
+  );
+  const [activeSlideIndex, setActiveSlideIndex] = useState(0);
+  const [measuredCarouselWidth, setMeasuredCarouselWidth] = useState<
+    number | null
+  >(null);
   const [userCoords, setUserCoords] = useState<Coordinates | null>(null);
   const [locatingUser, setLocatingUser] = useState(false);
   const [mapNotice, setMapNotice] = useState<string | null>(null);
@@ -510,7 +604,22 @@ export default function MapScreen() {
   const cardTranslateY = useAnimatedValue(240);
   const cardOpacity = useAnimatedValue(0);
 
-  const selectedSpotId = selectedSpot?.id ?? null;
+  const spotClusters = useMemo(() => groupSpotsIntoClusters(spots), [spots]);
+  const selectedCluster = useMemo(
+    () =>
+      spotClusters.find((cluster) => cluster.id === selectedClusterId) ?? null,
+    [spotClusters, selectedClusterId]
+  );
+
+  const carouselWidth =
+    measuredCarouselWidth ?? Math.max(240, windowWidth - 60);
+  const selectedClusterKey = selectedCluster?.id ?? null;
+  const clusterSpots = selectedCluster?.spots ?? [];
+  const safeSlideIndex =
+    clusterSpots.length > 0
+      ? Math.min(activeSlideIndex, clusterSpots.length - 1)
+      : 0;
+  const activeSpot = clusterSpots[safeSlideIndex] ?? null;
 
   const leafletHtml = useMemo(() => {
     if (!initialMapConfig) return null;
@@ -590,9 +699,15 @@ export default function MapScreen() {
           );
         }
 
-        setSelectedSpot((current) => {
-          if (!current) return null;
-          return nextSpots.find((item) => item.id === current.id) ?? null;
+        setSelectedClusterId((currentId) => {
+          if (!currentId) return null;
+          const nextClusters = groupSpotsIntoClusters(nextSpots);
+          const matching = nextClusters.find(
+            (cluster) =>
+              cluster.id === currentId ||
+              cluster.spots.some((item) => item.id === currentId)
+          );
+          return matching?.id ?? null;
         });
       })();
 
@@ -604,28 +719,30 @@ export default function MapScreen() {
 
   useEffect(() => {
     if (!isMapReady) return;
-    const serializedSpots = spots.map((spot) => {
-      const author = getSpotAuthor(spot);
+    const serializedClusters = spotClusters.map((cluster) => {
+      const leadSpot = cluster.spots[0];
+      const author = getSpotAuthor(leadSpot);
       return {
-        id: spot.id,
-        placeName: spot.place_name,
-        latitude: spot.latitude,
-        longitude: spot.longitude,
+        id: cluster.id,
+        placeName: leadSpot.place_name,
+        latitude: cluster.latitude,
+        longitude: cluster.longitude,
         color: author?.avatar_color || COLORS.primary,
+        count: cluster.spots.length,
       };
     });
 
     runMapScript(
-      `window.__jejakMap&&window.__jejakMap.setSpots(${JSON.stringify(serializedSpots)});`
+      `window.__jejakMap&&window.__jejakMap.setSpots(${JSON.stringify(serializedClusters)});`
     );
-  }, [isMapReady, spots, runMapScript]);
+  }, [isMapReady, spotClusters, runMapScript]);
 
   useEffect(() => {
     if (!isMapReady) return;
     runMapScript(
-      `window.__jejakMap&&window.__jejakMap.setSelectedSpot(${JSON.stringify(selectedSpotId)});`
+      `window.__jejakMap&&window.__jejakMap.setSelectedSpot(${JSON.stringify(selectedClusterKey)});`
     );
-  }, [isMapReady, selectedSpotId, runMapScript]);
+  }, [isMapReady, selectedClusterKey, runMapScript]);
 
   useEffect(() => {
     if (!isMapReady || !userCoords) return;
@@ -635,7 +752,7 @@ export default function MapScreen() {
   }, [isMapReady, userCoords, runMapScript]);
 
   useEffect(() => {
-    if (!selectedSpot) return;
+    if (!selectedClusterKey) return;
 
     cardTranslateY.setValue(240);
     cardOpacity.setValue(0);
@@ -653,18 +770,56 @@ export default function MapScreen() {
         useNativeDriver: Platform.OS !== 'web',
       }),
     ]).start();
-  }, [selectedSpot, cardTranslateY, cardOpacity]);
+  }, [selectedClusterKey, cardTranslateY, cardOpacity]);
 
   const handleClosePreview = () => {
-    if (!selectedSpot) return;
-    setSelectedSpot(null);
+    if (!selectedClusterId) return;
+    setSelectedClusterId(null);
+    setActiveSlideIndex(0);
   };
 
+  const handleStepSlide = useCallback(
+    (nextIndex: number) => {
+      if (clusterSpots.length <= 1) return;
+      const clamped = Math.max(
+        0,
+        Math.min(clusterSpots.length - 1, nextIndex)
+      );
+      if (clamped === safeSlideIndex) return;
+
+      void Haptics.selectionAsync().catch(() => {});
+      setActiveSlideIndex(clamped);
+      carouselRef.current?.scrollToIndex({
+        index: clamped,
+        animated: true,
+      });
+    },
+    [clusterSpots.length, safeSlideIndex]
+  );
+
+  const handleCarouselMomentumEnd = useCallback(
+    (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+      if (carouselWidth <= 0 || clusterSpots.length <= 1) return;
+      const rawIndex = Math.round(
+        event.nativeEvent.contentOffset.x / carouselWidth
+      );
+      const clamped = Math.max(
+        0,
+        Math.min(clusterSpots.length - 1, rawIndex)
+      );
+      if (clamped !== safeSlideIndex) {
+        void Haptics.selectionAsync().catch(() => {});
+        setActiveSlideIndex(clamped);
+      }
+    },
+    [carouselWidth, clusterSpots.length, safeSlideIndex]
+  );
+
   const handleOpenInMaps = useCallback(async () => {
-    if (!selectedSpot) return;
+    if (!activeSpot) return;
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
 
-    const mapsUrl = `https://www.google.com/maps/search/?api=1&query=${selectedSpot.latitude},${selectedSpot.longitude}`;
+    const mapsUrl = `https://www.google.com/maps/search/?api=1&query=${activeSpot.latitude},${activeSpot.longitude}`;
     try {
       await Linking.openURL(mapsUrl);
     } catch {
@@ -676,7 +831,7 @@ export default function MapScreen() {
         message: 'Aplikasi peta tidak bisa dibuka di perangkat ini.',
       });
     }
-  }, [selectedSpot, showAlert]);
+  }, [activeSpot, showAlert]);
 
   const handleWebViewMessage = (event: WebViewMessageEvent) => {
     try {
@@ -698,15 +853,20 @@ export default function MapScreen() {
       }
 
       if (message.type === 'SELECT_SPOT' && typeof message.spotId === 'string') {
-        const targetSpot = spots.find((item) => item.id === message.spotId);
-        if (!targetSpot) return;
+        const targetCluster = spotClusters.find(
+          (cluster) =>
+            cluster.id === message.spotId ||
+            cluster.spots.some((item) => item.id === message.spotId)
+        );
+        if (!targetCluster) return;
 
         void Haptics.selectionAsync().catch(() => {});
         setMapNotice(null);
-        setSelectedSpot(targetSpot);
+        setActiveSlideIndex(0);
+        setSelectedClusterId(targetCluster.id);
 
         runMapScript(
-          `window.__jejakMap&&window.__jejakMap.flyTo(${targetSpot.latitude},${targetSpot.longitude},${FOCUSED_ZOOM});`
+          `window.__jejakMap&&window.__jejakMap.flyTo(${targetCluster.latitude},${targetCluster.longitude},${FOCUSED_ZOOM});`
         );
       }
     } catch {
@@ -807,13 +967,6 @@ export default function MapScreen() {
     );
   }
 
-  const selectedAuthor = selectedSpot ? getSpotAuthor(selectedSpot) : null;
-  const selectedAuthorName =
-    selectedAuthor?.username?.trim() || 'Penjelajah';
-  const selectedAvatarColor =
-    selectedAuthor?.avatar_color || COLORS.primary;
-  const selectedCaption = selectedSpot?.caption?.trim() ?? '';
-
   return (
     <View style={styles.container}>
       <WebView
@@ -887,7 +1040,7 @@ export default function MapScreen() {
         </View>
       ) : null}
 
-      {selectedSpot ? (
+      {selectedCluster && activeSpot ? (
         <Animated.View
           style={[
             styles.bottomSheetContainer,
@@ -898,64 +1051,179 @@ export default function MapScreen() {
           ]}
         >
           <RetroCard style={styles.previewCard}>
-            <View style={styles.previewRow}>
-              <FilteredSpotImage
-                uri={selectedSpot.photo_url}
-                style={styles.previewThumb}
-                contentFit="cover"
-                transition={180}
-              />
-
-              <View style={styles.previewInfo}>
-                <View style={styles.previewHeaderRow}>
-                  <Text style={styles.previewTitle} numberOfLines={1}>
-                    {selectedSpot.place_name}
-                  </Text>
+            <View style={styles.previewTopBar}>
+              {clusterSpots.length > 1 ? (
+                <View style={styles.carouselStepper}>
                   <Pressable
-                    onPress={handleClosePreview}
-                    hitSlop={8}
+                    onPress={() => handleStepSlide(safeSlideIndex - 1)}
+                    disabled={safeSlideIndex === 0}
+                    hitSlop={6}
                     accessibilityRole="button"
-                    accessibilityLabel="Tutup pratinjau"
+                    accessibilityLabel="Spot sebelumnya"
                     style={({ pressed }) => [
-                      styles.closeButton,
-                      pressed && styles.closeButtonPressed,
+                      styles.stepButton,
+                      safeSlideIndex === 0 && styles.stepButtonDisabled,
+                      pressed && safeSlideIndex > 0 && styles.closeButtonPressed,
                     ]}
                   >
-                    <Text style={styles.closeButtonText}>✕</Text>
+                    <Text style={styles.stepButtonText}>{'<'}</Text>
+                  </Pressable>
+
+                  <Text style={styles.stepCounterText}>
+                    {safeSlideIndex + 1} / {clusterSpots.length}
+                  </Text>
+
+                  <Pressable
+                    onPress={() => handleStepSlide(safeSlideIndex + 1)}
+                    disabled={safeSlideIndex >= clusterSpots.length - 1}
+                    hitSlop={6}
+                    accessibilityRole="button"
+                    accessibilityLabel="Spot berikutnya"
+                    style={({ pressed }) => [
+                      styles.stepButton,
+                      safeSlideIndex >= clusterSpots.length - 1 &&
+                        styles.stepButtonDisabled,
+                      pressed &&
+                        safeSlideIndex < clusterSpots.length - 1 &&
+                        styles.closeButtonPressed,
+                    ]}
+                  >
+                    <Text style={styles.stepButtonText}>{'>'}</Text>
                   </Pressable>
                 </View>
-
-                {selectedSpot.area_name ? (
-                  <Text style={styles.previewArea} numberOfLines={1}>
-                    📍 {selectedSpot.area_name}
-                  </Text>
-                ) : null}
-
-                {selectedCaption.length > 0 ? (
-                  <Text style={styles.previewCaption} numberOfLines={2}>
-                    {selectedCaption}
-                  </Text>
-                ) : null}
-
-                <View style={styles.previewMetaRow}>
-                  <View
-                    style={[
-                      styles.previewAuthorDot,
-                      { backgroundColor: selectedAvatarColor },
-                    ]}
-                  />
-                  <Text style={styles.previewMetaText} numberOfLines={1}>
-                    {selectedAuthorName} •{' '}
-                    {formatRelativeTime(selectedSpot.created_at)}
-                  </Text>
+              ) : (
+                <View style={styles.singleSpotTag}>
+                  <Text style={styles.singleSpotTagText}>DETAIL SPOT</Text>
                 </View>
-              </View>
+              )}
+
+              <Pressable
+                onPress={handleClosePreview}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel="Tutup pratinjau"
+                style={({ pressed }) => [
+                  styles.closeButton,
+                  pressed && styles.closeButtonPressed,
+                ]}
+              >
+                <Text style={styles.closeButtonText}>✕</Text>
+              </Pressable>
             </View>
+
+            <View
+              style={styles.carouselViewport}
+              onLayout={(event) => {
+                const measured = Math.round(event.nativeEvent.layout.width);
+                if (measured > 0 && measured !== measuredCarouselWidth) {
+                  setMeasuredCarouselWidth(measured);
+                }
+              }}
+            >
+              <FlatList
+                key={selectedCluster.id}
+                ref={carouselRef}
+                data={clusterSpots}
+                keyExtractor={(item) => item.id}
+                horizontal
+                pagingEnabled
+                decelerationRate="fast"
+                bounces={false}
+                showsHorizontalScrollIndicator={false}
+                getItemLayout={(_, index) => ({
+                  length: carouselWidth,
+                  offset: carouselWidth * index,
+                  index,
+                })}
+                onMomentumScrollEnd={handleCarouselMomentumEnd}
+                renderItem={({ item }) => {
+                  const slideAuthor = getSpotAuthor(item);
+                  const slideAuthorName =
+                    slideAuthor?.username?.trim() || 'Penjelajah';
+                  const slideAvatarColor =
+                    slideAuthor?.avatar_color || COLORS.primary;
+                  const slideCaption = item.caption?.trim() ?? '';
+
+                  return (
+                    <View
+                      style={[styles.previewSlide, { width: carouselWidth }]}
+                    >
+                      <View style={styles.previewRow}>
+                        <FilteredSpotImage
+                          uri={item.photo_url}
+                          style={styles.previewThumb}
+                          contentFit="cover"
+                          transition={180}
+                        />
+
+                        <View style={styles.previewInfo}>
+                          <Text style={styles.previewTitle} numberOfLines={1}>
+                            {item.place_name}
+                          </Text>
+
+                          {item.area_name ? (
+                            <Text style={styles.previewArea} numberOfLines={1}>
+                              📍 {item.area_name}
+                            </Text>
+                          ) : null}
+
+                          {slideCaption.length > 0 ? (
+                            <Text
+                              style={styles.previewCaption}
+                              numberOfLines={2}
+                            >
+                              {slideCaption}
+                            </Text>
+                          ) : null}
+
+                          <View style={styles.previewMetaRow}>
+                            <View
+                              style={[
+                                styles.previewAuthorDot,
+                                { backgroundColor: slideAvatarColor },
+                              ]}
+                            />
+                            <Text
+                              style={styles.previewMetaText}
+                              numberOfLines={1}
+                            >
+                              {slideAuthorName} •{' '}
+                              {formatRelativeTime(item.created_at)}
+                            </Text>
+                          </View>
+                        </View>
+                      </View>
+                    </View>
+                  );
+                }}
+              />
+            </View>
+
+            {clusterSpots.length > 1 ? (
+              <View style={styles.dotIndicatorRow}>
+                {clusterSpots.map((spotItem, index) => {
+                  const isActiveDot = index === safeSlideIndex;
+                  return (
+                    <Pressable
+                      key={spotItem.id}
+                      onPress={() => handleStepSlide(index)}
+                      hitSlop={4}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Lihat spot ke ${index + 1}`}
+                      style={[
+                        styles.carouselDot,
+                        isActiveDot && styles.carouselDotActive,
+                      ]}
+                    />
+                  );
+                })}
+              </View>
+            ) : null}
 
             <Pressable
               onPress={() => void handleOpenInMaps()}
               accessibilityRole="button"
-              accessibilityLabel={`Buka lokasi ${selectedSpot.place_name} di Maps`}
+              accessibilityLabel={`Buka lokasi ${activeSpot.place_name} di Maps`}
               style={({ pressed }) => [
                 styles.openMapsButton,
                 pressed && styles.openMapsButtonPressed,
@@ -1126,7 +1394,67 @@ const styles = StyleSheet.create({
   previewCard: {
     width: '100%',
     padding: 12,
-    gap: 10,
+    gap: 9,
+  },
+  previewTopBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  singleSpotTag: {
+    backgroundColor: COLORS.surfaceMuted,
+    borderWidth: 1.5,
+    borderColor: COLORS.ink,
+    borderRadius: 6,
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+  },
+  singleSpotTagText: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 9,
+    color: COLORS.ink,
+    includeFontPadding: false,
+  },
+  carouselStepper: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  stepButton: {
+    width: 26,
+    height: 26,
+    borderRadius: 7,
+    backgroundColor: '#E9B84A',
+    borderWidth: 1.5,
+    borderColor: COLORS.ink,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  stepButtonDisabled: {
+    backgroundColor: COLORS.surfaceMuted,
+    opacity: 0.45,
+  },
+  stepButtonText: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 12,
+    color: COLORS.ink,
+    includeFontPadding: false,
+  },
+  stepCounterText: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 11,
+    color: COLORS.ink,
+    minWidth: 42,
+    textAlign: 'center',
+    includeFontPadding: false,
+  },
+  carouselViewport: {
+    width: '100%',
+    overflow: 'hidden',
+  },
+  previewSlide: {
+    justifyContent: 'center',
   },
   previewRow: {
     flexDirection: 'row',
@@ -1146,18 +1474,30 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 4,
   },
-  previewHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
   previewTitle: {
-    flex: 1,
     fontFamily: FONTS.pixelBold,
     fontSize: 14,
     color: COLORS.ink,
     includeFontPadding: false,
+  },
+  dotIndicatorRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  carouselDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+    backgroundColor: COLORS.surfaceMuted,
+    borderWidth: 1.5,
+    borderColor: COLORS.ink,
+  },
+  carouselDotActive: {
+    width: 18,
+    backgroundColor: '#E9B84A',
   },
   closeButton: {
     width: 26,

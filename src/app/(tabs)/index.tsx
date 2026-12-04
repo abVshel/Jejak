@@ -29,27 +29,14 @@ import {
   type SpotComment,
   type SpotItem,
 } from '@/components/SpotPostCard';
+import { StorageCleanupModal } from '@/components/StorageCleanupModal';
 import { COLORS, FONTS } from '@/constants/theme';
 import { useAlert } from '@/context/AlertContext';
 import { AVATAR_COLORS, type PartyMember, useAuth } from '@/context/AuthContext';
+import { extractSpotStoragePath } from '@/lib/spotStorage';
 import { supabase } from '@/lib/supabase';
 
-const TOTAL_SLOTS = 5;
-
-function extractStoragePath(photoUrl: string): string | null {
-  const marker = '/spot-photos/';
-  const index = photoUrl.indexOf(marker);
-  if (index === -1) return null;
-
-  const rawPath = photoUrl.slice(index + marker.length).split('?')[0];
-  if (!rawPath) return null;
-
-  try {
-    return decodeURIComponent(rawPath);
-  } catch {
-    return rawPath;
-  }
-}
+const DEFAULT_MAX_PARTY_MEMBERS = 5;
 
 function SpotSeparator() {
   return <View style={styles.itemSeparator} />;
@@ -102,6 +89,7 @@ export default function QuestLogScreen() {
   );
   const [kickingUserId, setKickingUserId] = useState<string | null>(null);
   const [partyActionLoading, setPartyActionLoading] = useState(false);
+  const [cleanupModalVisible, setCleanupModalVisible] = useState(false);
 
   const [editingSpot, setEditingSpot] = useState<SpotItem | null>(null);
   const [editPlaceName, setEditPlaceName] = useState('');
@@ -509,7 +497,7 @@ export default function QuestLogScreen() {
           return;
         }
 
-        const storagePath = extractStoragePath(spot.photo_url);
+        const storagePath = extractSpotStoragePath(spot.photo_url);
         if (storagePath) {
           await supabase.storage.from('spot-photos').remove([storagePath]);
         }
@@ -655,7 +643,7 @@ export default function QuestLogScreen() {
         }
 
         for (const spot of spots) {
-          const extracted = extractStoragePath(spot.photo_url);
+          const extracted = extractSpotStoragePath(spot.photo_url);
           if (extracted) {
             pathSet.add(extracted);
           }
@@ -889,14 +877,28 @@ export default function QuestLogScreen() {
     return spots.filter((spot) => spot.user_id === selectedMemberId);
   }, [spots, selectedMemberId]);
 
+  const maxPartyMembers =
+    typeof party?.max_members === 'number' && party.max_members > 0
+      ? party.max_members
+      : DEFAULT_MAX_PARTY_MEMBERS;
+
   const slots = useMemo(
     () =>
       Array.from(
-        { length: TOTAL_SLOTS },
+        { length: maxPartyMembers },
         (_, index) => partyMembers[index] ?? null
       ),
-    [partyMembers]
+    [partyMembers, maxPartyMembers]
   );
+
+  const handleCleanupSuccess = useCallback(async () => {
+    if (!partyId) return;
+    const result = await fetchSpotsForParty(partyId);
+    if (!result.hasError) {
+      setFeedError(null);
+      setSpots(result.data);
+    }
+  }, [partyId]);
 
   const listHeader = (
     <View style={styles.listHeader}>
@@ -926,7 +928,7 @@ export default function QuestLogScreen() {
                 tintColor={COLORS.ink}
               />
               <Text style={styles.headerPillText}>
-                {partyMembers.length}/{TOTAL_SLOTS}
+                {partyMembers.length}/{maxPartyMembers}
               </Text>
               <SymbolView
                 name={{
@@ -992,16 +994,28 @@ export default function QuestLogScreen() {
         {showMembers ? (
           <View style={styles.membersDrawer}>
             <View style={styles.membersDrawerHeader}>
-              <Text style={styles.membersDrawerTitle}>ANGGOTA GENG</Text>
-              <Text style={styles.membersDrawerHint}>Maks. 5 orang</Text>
+              <Text style={styles.membersDrawerTitle}>ANGGOTA PARTY</Text>
+              <Text style={styles.membersDrawerHint}>
+                {partyMembers.length}/{maxPartyMembers} Anggota
+              </Text>
             </View>
 
-            <View style={styles.membersGrid}>
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.membersHorizontalRow}
+            >
               {slots.map((member, index) => {
                 if (!member) {
                   return (
-                    <View key={`empty-${index}`} style={styles.emptySlotChip}>
-                      <Text style={styles.emptySlotChipText}>Slot kosong</Text>
+                    <View
+                      key={`empty-${index}`}
+                      style={styles.emptySlotCard}
+                    >
+                      <Text style={styles.emptySlotCardNumber}>
+                        #{index + 1}
+                      </Text>
+                      <Text style={styles.emptySlotCardText}>Kosong</Text>
                     </View>
                   );
                 }
@@ -1016,63 +1030,83 @@ export default function QuestLogScreen() {
                 const isKickingThis = kickingUserId === member.user_id;
 
                 return (
-                  <View key={member.id} style={styles.memberSlotChip}>
-                    <RetroAvatar
-                      avatarId={member.profile?.avatar_url}
-                      username={memberName}
-                      fallbackColor={avatarColor}
-                      size={26}
-                      rounded={6}
-                    />
-                    <Text style={styles.memberSlotName} numberOfLines={1}>
+                  <View key={member.id} style={styles.memberSlotCard}>
+                    <View style={styles.memberSlotCardTop}>
+                      <RetroAvatar
+                        avatarId={member.profile?.avatar_url}
+                        username={memberName}
+                        fallbackColor={avatarColor}
+                        size={34}
+                        rounded={8}
+                      />
+                      {isMemberLeader ? (
+                        <View style={styles.leaderTag}>
+                          <Text style={styles.leaderTagText}>KETUA</Text>
+                        </View>
+                      ) : isLeader && !isSelf ? (
+                        <Pressable
+                          onPress={() => handleRequestKickMember(member)}
+                          disabled={
+                            Boolean(kickingUserId) ||
+                            partyActionLoading ||
+                            signingOut
+                          }
+                          hitSlop={6}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Keluarkan ${memberName}`}
+                          style={({ pressed }) => [
+                            styles.kickButton,
+                            pressed && styles.pressedFade,
+                            (Boolean(kickingUserId) || partyActionLoading) &&
+                              styles.kickButtonDisabled,
+                          ]}
+                        >
+                          <Text style={styles.kickButtonText}>
+                            {isKickingThis ? '...' : 'KICK'}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+
+                    <Text style={styles.memberSlotCardName} numberOfLines={1}>
                       {memberName}
-                      {isSelf ? ' (Kamu)' : ''}
                     </Text>
-                    {isMemberLeader ? (
-                      <View style={styles.leaderTag}>
-                        <Text style={styles.leaderTagText}>KETUA</Text>
-                      </View>
-                    ) : null}
-                    {isLeader && !isSelf ? (
-                      <Pressable
-                        onPress={() => handleRequestKickMember(member)}
-                        disabled={
-                          Boolean(kickingUserId) ||
-                          partyActionLoading ||
-                          signingOut
-                        }
-                        hitSlop={6}
-                        accessibilityRole="button"
-                        accessibilityLabel={`Keluarkan ${memberName}`}
-                        style={({ pressed }) => [
-                          styles.kickButton,
-                          pressed && styles.pressedFade,
-                          (Boolean(kickingUserId) || partyActionLoading) &&
-                            styles.kickButtonDisabled,
-                        ]}
-                      >
-                        <Text style={styles.kickButtonText}>
-                          {isKickingThis ? '...' : 'KICK'}
-                        </Text>
-                      </Pressable>
-                    ) : null}
+                    <Text style={styles.memberSlotRoleText} numberOfLines={1}>
+                      {isSelf ? 'Kamu' : 'Anggota'}
+                    </Text>
                   </View>
                 );
               })}
-            </View>
+            </ScrollView>
 
             <View style={styles.drawerActions}>
               {isLeader ? (
-                <RetroButton
-                  title={
-                    partyActionLoading ? 'MEMBUBARKAN...' : 'BUBARKAN PARTY'
-                  }
-                  onPress={handleRequestDisbandParty}
-                  loading={partyActionLoading}
-                  disabled={Boolean(kickingUserId) || signingOut}
-                  size="sm"
-                  variant="primary"
-                />
+                <>
+                  <RetroButton
+                    title="BERSIHKAN PENYIMPANAN"
+                    onPress={() => {
+                      void Haptics.selectionAsync().catch(() => {});
+                      setCleanupModalVisible(true);
+                    }}
+                    disabled={
+                      partyActionLoading ||
+                      Boolean(kickingUserId) ||
+                      signingOut
+                    }
+                    size="sm"
+                    variant="gold"
+                  />
+                  <RetroButton
+                    title={
+                      partyActionLoading ? 'MEMBUBARKAN...' : 'BUBARKAN PARTY'
+                    }
+                    onPress={handleRequestDisbandParty}
+                    loading={partyActionLoading}
+                    disabled={Boolean(kickingUserId) || signingOut}
+                    size="sm"
+                    variant="primary"
+                  />
+                </>
               ) : (
                 <RetroButton
                   title={partyActionLoading ? 'KELUAR...' : 'KELUAR PARTY'}
@@ -1320,6 +1354,13 @@ export default function QuestLogScreen() {
           </Animated.View>
         </KeyboardAvoidingView>
       </Modal>
+      <StorageCleanupModal
+        visible={cleanupModalVisible}
+        partyId={partyId}
+        partyName={party?.name}
+        onClose={() => setCleanupModalVisible(false)}
+        onCleanupSuccess={handleCleanupSuccess}
+      />
     </SafeAreaView>
   );
 }
@@ -1470,36 +1511,49 @@ const styles = StyleSheet.create({
     includeFontPadding: false,
   },
   membersDrawerHint: {
-    fontFamily: FONTS.mono,
+    fontFamily: FONTS.monoBold,
     fontSize: 11,
-    color: COLORS.inkMuted,
+    color: COLORS.ink,
   },
-  membersGrid: {
-    gap: 6,
+  membersHorizontalRow: {
+    flexDirection: 'row',
+    alignItems: 'stretch',
+    gap: 8,
+    paddingVertical: 2,
   },
-  memberSlotChip: {
+  memberSlotCard: {
+    width: 118,
+    backgroundColor: COLORS.background,
+    borderWidth: 2,
+    borderColor: COLORS.ink,
+    borderRadius: 10,
+    paddingHorizontal: 9,
+    paddingVertical: 8,
+    gap: 5,
+    justifyContent: 'space-between',
+  },
+  memberSlotCardTop: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
-    backgroundColor: COLORS.background,
-    borderWidth: 1.5,
-    borderColor: COLORS.ink,
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
+    justifyContent: 'space-between',
+    gap: 6,
   },
-  memberSlotName: {
-    flex: 1,
+  memberSlotCardName: {
     fontFamily: FONTS.monoBold,
     fontSize: 12,
     color: COLORS.ink,
+  },
+  memberSlotRoleText: {
+    fontFamily: FONTS.mono,
+    fontSize: 10,
+    color: COLORS.inkMuted,
   },
   leaderTag: {
     backgroundColor: COLORS.gold,
     borderWidth: 1,
     borderColor: COLORS.ink,
     borderRadius: 5,
-    paddingHorizontal: 6,
+    paddingHorizontal: 5,
     paddingVertical: 2,
   },
   leaderTagText: {
@@ -1513,30 +1567,40 @@ const styles = StyleSheet.create({
     borderWidth: 1.5,
     borderColor: COLORS.danger,
     borderRadius: 6,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
   },
   kickButtonDisabled: {
     opacity: 0.55,
   },
   kickButtonText: {
     fontFamily: FONTS.pixelBold,
-    fontSize: 9,
+    fontSize: 8.5,
     color: COLORS.danger,
     includeFontPadding: false,
   },
-  emptySlotChip: {
+  emptySlotCard: {
+    width: 96,
     borderWidth: 1.5,
     borderStyle: 'dashed',
     borderColor: COLORS.inkMuted,
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
+    borderRadius: 10,
+    paddingHorizontal: 8,
+    paddingVertical: 8,
     backgroundColor: COLORS.surface,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 3,
   },
-  emptySlotChipText: {
-    fontFamily: FONTS.mono,
+  emptySlotCardNumber: {
+    fontFamily: FONTS.pixelBold,
     fontSize: 11,
+    color: COLORS.inkMuted,
+    includeFontPadding: false,
+  },
+  emptySlotCardText: {
+    fontFamily: FONTS.mono,
+    fontSize: 10,
     color: COLORS.inkMuted,
   },
   drawerActions: {
