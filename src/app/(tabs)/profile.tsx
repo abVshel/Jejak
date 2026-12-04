@@ -1,5 +1,6 @@
 import * as Haptics from 'expo-haptics';
-import { useState } from 'react';
+import { useFocusEffect } from 'expo-router';
+import { useCallback, useState } from 'react';
 import {
   Animated,
   KeyboardAvoidingView,
@@ -52,6 +53,67 @@ function mapPasswordError(message: string): string {
     return 'Sesi masuk perlu disegarkan. Coba masuk ulang lalu ubah sandi.';
   }
   return 'Gagal memperbarui kata sandi. Coba lagi sebentar ya.';
+}
+
+interface AdventureStats {
+  totalJejak: number;
+  uniqueSpots: number;
+  reactionsReceived: number;
+}
+
+async function fetchUserAdventureStats(
+  userId: string
+): Promise<AdventureStats> {
+  const {
+    count: spotsCount,
+    data: userSpots,
+    error: spotsError,
+  } = await supabase
+    .from('spots')
+    .select('id, place_name', { count: 'exact' })
+    .eq('user_id', userId);
+
+  if (spotsError || !userSpots) {
+    throw spotsError ?? new Error('Gagal memuat statistik jejak');
+  }
+
+  const totalJejak = spotsCount ?? userSpots.length;
+  const uniquePlaceNames = new Set<string>();
+  const spotIds: string[] = [];
+
+  for (const row of userSpots) {
+    if (typeof row.id === 'string') {
+      spotIds.push(row.id);
+    }
+    if (typeof row.place_name === 'string') {
+      const normalized = row.place_name.trim().toLowerCase();
+      if (normalized.length > 0) {
+        uniquePlaceNames.add(normalized);
+      }
+    }
+  }
+
+  let reactionsReceived = 0;
+  if (spotIds.length > 0) {
+    const CHUNK_SIZE = 150;
+    for (let i = 0; i < spotIds.length; i += CHUNK_SIZE) {
+      const chunk = spotIds.slice(i, i + CHUNK_SIZE);
+      const { count: chunkCount, error: reactionsError } = await supabase
+        .from('spot_reactions')
+        .select('id', { count: 'exact', head: true })
+        .in('spot_id', chunk);
+
+      if (!reactionsError && typeof chunkCount === 'number') {
+        reactionsReceived += chunkCount;
+      }
+    }
+  }
+
+  return {
+    totalJejak,
+    uniqueSpots: uniquePlaceNames.size,
+    reactionsReceived,
+  };
 }
 
 interface AvatarChoiceTileProps {
@@ -136,6 +198,37 @@ export default function ProfileScreen() {
   const [passwordSuccess, setPasswordSuccess] = useState<string | null>(null);
 
   const [signingOut, setSigningOut] = useState(false);
+
+  const [adventureStats, setAdventureStats] = useState<AdventureStats>({
+    totalJejak: 0,
+    uniqueSpots: 0,
+    reactionsReceived: 0,
+  });
+  const [loadingStats, setLoadingStats] = useState(true);
+
+  const userId = user?.id ?? null;
+
+  useFocusEffect(
+    useCallback(() => {
+      if (!userId) return;
+      let cancelled = false;
+
+      void fetchUserAdventureStats(userId)
+        .then((nextStats) => {
+          if (cancelled) return;
+          setAdventureStats(nextStats);
+          setLoadingStats(false);
+        })
+        .catch(() => {
+          if (cancelled) return;
+          setLoadingStats(false);
+        });
+
+      return () => {
+        cancelled = true;
+      };
+    }, [userId])
+  );
 
   const savedAvatarId: RetroAvatarId = isRetroAvatarId(profile?.avatar_url)
     ? profile.avatar_url
@@ -417,6 +510,55 @@ export default function ProfileScreen() {
                       </Text>
                     </View>
                   ) : null}
+                </View>
+              </View>
+
+              <View style={styles.rpgStatsSection}>
+                <Text style={styles.rpgStatsHeading}>
+                  STATISTIK PETUALANGAN
+                </Text>
+                <View style={styles.rpgStatsRow}>
+                  <View style={[styles.rpgStatBox, styles.rpgStatBoxPrimary]}>
+                    <Text style={styles.rpgStatValue}>
+                      {loadingStats ? '…' : adventureStats.totalJejak}
+                    </Text>
+                    <Text
+                      style={styles.rpgStatLabel}
+                      numberOfLines={2}
+                      adjustsFontSizeToFit
+                      minimumFontScale={0.8}
+                    >
+                      TOTAL JEJAK
+                    </Text>
+                  </View>
+
+                  <View style={[styles.rpgStatBox, styles.rpgStatBoxSecondary]}>
+                    <Text style={styles.rpgStatValue}>
+                      {loadingStats ? '…' : adventureStats.uniqueSpots}
+                    </Text>
+                    <Text
+                      style={styles.rpgStatLabel}
+                      numberOfLines={2}
+                      adjustsFontSizeToFit
+                      minimumFontScale={0.8}
+                    >
+                      SPOT UNIK
+                    </Text>
+                  </View>
+
+                  <View style={[styles.rpgStatBox, styles.rpgStatBoxGold]}>
+                    <Text style={styles.rpgStatValue}>
+                      {loadingStats ? '…' : adventureStats.reactionsReceived}
+                    </Text>
+                    <Text
+                      style={styles.rpgStatLabel}
+                      numberOfLines={2}
+                      adjustsFontSizeToFit
+                      minimumFontScale={0.8}
+                    >
+                      REAKSI DITERIMA
+                    </Text>
+                  </View>
                 </View>
               </View>
 
@@ -738,6 +880,58 @@ const styles = StyleSheet.create({
     fontFamily: FONTS.monoBold,
     fontSize: 11,
     color: COLORS.ink,
+  },
+  rpgStatsSection: {
+    paddingTop: 12,
+    borderTopWidth: 2,
+    borderTopColor: COLORS.surfaceMuted,
+    gap: 8,
+  },
+  rpgStatsHeading: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 10,
+    letterSpacing: 0.7,
+    color: COLORS.inkMuted,
+    includeFontPadding: false,
+  },
+  rpgStatsRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  rpgStatBox: {
+    flex: 1,
+    backgroundColor: COLORS.background,
+    borderWidth: 2,
+    borderColor: COLORS.ink,
+    borderRadius: 10,
+    paddingVertical: 10,
+    paddingHorizontal: 6,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+  },
+  rpgStatBoxPrimary: {
+    backgroundColor: '#FBECE7',
+  },
+  rpgStatBoxSecondary: {
+    backgroundColor: '#E5EFEA',
+  },
+  rpgStatBoxGold: {
+    backgroundColor: '#FAF0C8',
+  },
+  rpgStatValue: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 20,
+    color: COLORS.ink,
+    includeFontPadding: false,
+  },
+  rpgStatLabel: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 8.5,
+    lineHeight: 11,
+    color: COLORS.ink,
+    textAlign: 'center',
+    includeFontPadding: false,
   },
   editDrawer: {
     paddingTop: 14,

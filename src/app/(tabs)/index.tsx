@@ -26,7 +26,7 @@ import { RetroButton } from '@/components/RetroButton';
 import { RetroCard } from '@/components/RetroCard';
 import {
   SpotPostCard,
-  type ReactionEmoji,
+  type SpotComment,
   type SpotItem,
 } from '@/components/SpotPostCard';
 import { COLORS, FONTS } from '@/constants/theme';
@@ -62,7 +62,7 @@ async function fetchSpotsForParty(partyId: string): Promise<{
   const { data, error } = await supabase
     .from('spots')
     .select(
-      'id, party_id, user_id, place_name, caption, photo_url, latitude, longitude, area_name, created_at, profiles(username, avatar_color, avatar_url), spot_reactions(id, user_id, emoji)'
+      'id, party_id, user_id, place_name, caption, photo_url, latitude, longitude, area_name, created_at, profiles(username, avatar_color, avatar_url), spot_reactions(id, user_id, emoji), spot_comments(id, spot_id, user_id, content, created_at, profiles(username, avatar_color, avatar_url))'
     )
     .eq('party_id', partyId)
     .order('created_at', { ascending: false });
@@ -78,6 +78,7 @@ export default function QuestLogScreen() {
   const { showAlert } = useAlert();
   const {
     user,
+    profile,
     party,
     partyMembers,
     refreshParty,
@@ -96,6 +97,9 @@ export default function QuestLogScreen() {
   const [showMembers, setShowMembers] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const [deletingSpotId, setDeletingSpotId] = useState<string | null>(null);
+  const [deletingCommentId, setDeletingCommentId] = useState<string | null>(
+    null
+  );
   const [kickingUserId, setKickingUserId] = useState<string | null>(null);
   const [partyActionLoading, setPartyActionLoading] = useState(false);
 
@@ -200,7 +204,7 @@ export default function QuestLogScreen() {
   };
 
   const handleToggleReaction = useCallback(
-    async (spotId: string, emoji: ReactionEmoji) => {
+    async (spotId: string, emoji: string) => {
       if (!user) return;
 
       const lockKey = `${spotId}:${emoji}`;
@@ -307,6 +311,179 @@ export default function QuestLogScreen() {
       }
     },
     [spots, user]
+  );
+
+  const handleAddComment = useCallback(
+    async (spotId: string, rawContent: string): Promise<boolean> => {
+      if (!user) return false;
+      const trimmedContent = rawContent.trim().slice(0, 140);
+      if (!trimmedContent) return false;
+
+      const tempId = `temp-comment-${Date.now()}-${Math.random()}`;
+      const optimisticComment: SpotComment = {
+        id: tempId,
+        spot_id: spotId,
+        user_id: user.id,
+        content: trimmedContent,
+        created_at: new Date().toISOString(),
+        profiles: {
+          username: profile?.username ?? null,
+          avatar_color: profile?.avatar_color ?? null,
+          avatar_url: profile?.avatar_url ?? null,
+        },
+      };
+
+      setSpots((prev) =>
+        prev.map((item) =>
+          item.id === spotId
+            ? {
+                ...item,
+                spot_comments: [
+                  ...(item.spot_comments ?? []),
+                  optimisticComment,
+                ],
+              }
+            : item
+        )
+      );
+
+      try {
+        const { data, error } = await supabase
+          .from('spot_comments')
+          .insert({
+            spot_id: spotId,
+            user_id: user.id,
+            content: trimmedContent,
+          })
+          .select(
+            'id, spot_id, user_id, content, created_at, profiles(username, avatar_color, avatar_url)'
+          )
+          .single();
+
+        if (error || !data) {
+          throw error ?? new Error('Comment insert failed');
+        }
+
+        const insertedComment = data as SpotComment;
+        setSpots((prev) =>
+          prev.map((item) =>
+            item.id === spotId
+              ? {
+                  ...item,
+                  spot_comments: (item.spot_comments ?? []).map((c) =>
+                    c.id === tempId ? insertedComment : c
+                  ),
+                }
+              : item
+          )
+        );
+        return true;
+      } catch {
+        setSpots((prev) =>
+          prev.map((item) =>
+            item.id === spotId
+              ? {
+                  ...item,
+                  spot_comments: (item.spot_comments ?? []).filter(
+                    (c) => c.id !== tempId
+                  ),
+                }
+              : item
+          )
+        );
+        void Haptics.notificationAsync(
+          Haptics.NotificationFeedbackType.Error
+        ).catch(() => {});
+        showAlert({
+          title: 'Gagal Mengirim Catatan',
+          message: 'Catatan singkat belum terkirim. Coba lagi sebentar ya.',
+        });
+        return false;
+      }
+    },
+    [user, profile, showAlert]
+  );
+
+  const executeDeleteComment = useCallback(
+    async (spotId: string, comment: SpotComment) => {
+      if (!user || deletingCommentId) return;
+      if (comment.user_id !== user.id && !isLeader) return;
+
+      setDeletingCommentId(comment.id);
+      try {
+        const { error } = await supabase
+          .from('spot_comments')
+          .delete()
+          .eq('id', comment.id);
+
+        if (error) {
+          void Haptics.notificationAsync(
+            Haptics.NotificationFeedbackType.Error
+          ).catch(() => {});
+          showAlert({
+            title: 'Gagal Menghapus Catatan',
+            message: 'Coba lagi beberapa saat ya.',
+          });
+          return;
+        }
+
+        setSpots((prev) =>
+          prev.map((item) =>
+            item.id === spotId
+              ? {
+                  ...item,
+                  spot_comments: (item.spot_comments ?? []).filter(
+                    (c) => c.id !== comment.id
+                  ),
+                }
+              : item
+          )
+        );
+        void Haptics.notificationAsync(
+          Haptics.NotificationFeedbackType.Success
+        ).catch(() => {});
+      } catch {
+        void Haptics.notificationAsync(
+          Haptics.NotificationFeedbackType.Error
+        ).catch(() => {});
+        showAlert({
+          title: 'Koneksi Terganggu',
+          message: 'Tidak bisa menghapus catatan saat ini.',
+        });
+      } finally {
+        setDeletingCommentId(null);
+      }
+    },
+    [user, isLeader, deletingCommentId, showAlert]
+  );
+
+  const handleRequestDeleteComment = useCallback(
+    (spotId: string, comment: SpotComment) => {
+      if (!user || (comment.user_id !== user.id && !isLeader)) return;
+      const commentAuthor = Array.isArray(comment.profiles)
+        ? (comment.profiles[0] ?? null)
+        : comment.profiles;
+      const authorLabel = commentAuthor?.username?.trim() || 'Penjelajah';
+
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(
+        () => {}
+      );
+      showAlert({
+        title: 'Hapus Catatan?',
+        message: `Catatan singkat dari ${authorLabel} akan dihapus permanen.`,
+        buttons: [
+          { text: 'Batal', style: 'cancel' },
+          {
+            text: 'Hapus',
+            style: 'destructive',
+            onPress: () => {
+              void executeDeleteComment(spotId, comment);
+            },
+          },
+        ],
+      });
+    },
+    [user, isLeader, executeDeleteComment, showAlert]
   );
 
   const executeDeleteSpot = useCallback(
@@ -1017,35 +1194,46 @@ export default function QuestLogScreen() {
 
   return (
     <SafeAreaView edges={['top', 'left', 'right']} style={styles.safeArea}>
-      <FlatList
-        data={filteredSpots}
-        keyExtractor={(item) => item.id}
-        renderItem={({ item }) => (
-          <SpotPostCard
-            spot={item}
-            currentUserId={user?.id ?? ''}
-            onToggleReaction={(spotId, emoji) =>
-              void handleToggleReaction(spotId, emoji)
-            }
-            onEdit={handleOpenEditModal}
-            onDelete={handleRequestDeleteSpot}
-            deleting={deletingSpotId === item.id}
-          />
-        )}
-        ListHeaderComponent={listHeader}
-        ListEmptyComponent={listEmpty}
-        contentContainerStyle={styles.listContent}
-        ItemSeparatorComponent={SpotSeparator}
-        showsVerticalScrollIndicator={false}
-        refreshControl={
-          <RefreshControl
-            refreshing={refreshing}
-            onRefresh={() => void handleRefresh()}
-            tintColor={COLORS.primary}
-            colors={[COLORS.primary]}
-          />
-        }
-      />
+      <KeyboardAvoidingView
+        style={styles.keyboardView}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      >
+        <FlatList
+          data={filteredSpots}
+          keyExtractor={(item) => item.id}
+          renderItem={({ item }) => (
+            <SpotPostCard
+              spot={item}
+              currentUserId={user?.id ?? ''}
+              isPartyLeader={isLeader}
+              onToggleReaction={(spotId, emoji) =>
+                void handleToggleReaction(spotId, emoji)
+              }
+              onAddComment={handleAddComment}
+              onDeleteComment={handleRequestDeleteComment}
+              onEdit={handleOpenEditModal}
+              onDelete={handleRequestDeleteSpot}
+              deleting={deletingSpotId === item.id}
+              deletingCommentId={deletingCommentId}
+            />
+          )}
+          ListHeaderComponent={listHeader}
+          ListEmptyComponent={listEmpty}
+          contentContainerStyle={styles.listContent}
+          ItemSeparatorComponent={SpotSeparator}
+          showsVerticalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="interactive"
+          refreshControl={
+            <RefreshControl
+              refreshing={refreshing}
+              onRefresh={() => void handleRefresh()}
+              tintColor={COLORS.primary}
+              colors={[COLORS.primary]}
+            />
+          }
+        />
+      </KeyboardAvoidingView>
 
       <Modal
         visible={Boolean(editingSpot)}
@@ -1140,6 +1328,9 @@ const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
     backgroundColor: COLORS.background,
+  },
+  keyboardView: {
+    flex: 1,
   },
   listContent: {
     paddingHorizontal: 16,

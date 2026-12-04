@@ -1,6 +1,7 @@
 import * as Haptics from 'expo-haptics';
 import * as Location from 'expo-location';
 import { useFocusEffect, useRouter } from 'expo-router';
+import { SymbolView } from 'expo-symbols';
 import {
   type Ref,
   useCallback,
@@ -659,6 +660,24 @@ export default function MapScreen() {
     setSelectedSpot(null);
   };
 
+  const handleOpenInMaps = useCallback(async () => {
+    if (!selectedSpot) return;
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+
+    const mapsUrl = `https://www.google.com/maps/search/?api=1&query=${selectedSpot.latitude},${selectedSpot.longitude}`;
+    try {
+      await Linking.openURL(mapsUrl);
+    } catch {
+      void Haptics.notificationAsync(
+        Haptics.NotificationFeedbackType.Error
+      ).catch(() => {});
+      showAlert({
+        title: 'Gagal Membuka Peta',
+        message: 'Aplikasi peta tidak bisa dibuka di perangkat ini.',
+      });
+    }
+  }, [selectedSpot, showAlert]);
+
   const handleWebViewMessage = (event: WebViewMessageEvent) => {
     try {
       const message = JSON.parse(event.nativeEvent.data) as MapBridgeMessage;
@@ -932,6 +951,27 @@ export default function MapScreen() {
                 </View>
               </View>
             </View>
+
+            <Pressable
+              onPress={() => void handleOpenInMaps()}
+              accessibilityRole="button"
+              accessibilityLabel={`Buka lokasi ${selectedSpot.place_name} di Maps`}
+              style={({ pressed }) => [
+                styles.openMapsButton,
+                pressed && styles.openMapsButtonPressed,
+              ]}
+            >
+              <SymbolView
+                name={{
+                  ios: 'location.fill',
+                  android: 'directions',
+                  web: 'directions',
+                }}
+                size={15}
+                tintColor={COLORS.ink}
+              />
+              <Text style={styles.openMapsButtonText}>BUKA DI MAPS</Text>
+            </Pressable>
           </RetroCard>
         </Animated.View>
       ) : spots.length === 0 ? (
@@ -1086,6 +1126,7 @@ const styles = StyleSheet.create({
   previewCard: {
     width: '100%',
     padding: 12,
+    gap: 10,
   },
   previewRow: {
     flexDirection: 'row',
@@ -1165,6 +1206,28 @@ const styles = StyleSheet.create({
     fontFamily: FONTS.mono,
     fontSize: 11,
     color: COLORS.inkMuted,
+  },
+  openMapsButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    backgroundColor: '#E9B84A',
+    borderWidth: 2,
+    borderColor: COLORS.ink,
+    borderRadius: 10,
+    paddingVertical: 9,
+    paddingHorizontal: 12,
+  },
+  openMapsButtonPressed: {
+    opacity: 0.82,
+    transform: [{ scale: 0.98 }],
+  },
+  openMapsButtonText: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 11,
+    color: COLORS.ink,
+    includeFontPadding: false,
   },
   emptyCard: {
     width: '100%',
