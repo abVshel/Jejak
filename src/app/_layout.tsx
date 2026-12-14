@@ -7,6 +7,9 @@ import {
   SpaceMono_700Bold,
 } from '@expo-google-fonts/space-mono';
 import { useFonts } from 'expo-font';
+import Ionicons from '@expo/vector-icons/Ionicons';
+import * as Haptics from 'expo-haptics';
+import * as Notifications from 'expo-notifications';
 import {
   Stack,
   useGlobalSearchParams,
@@ -17,28 +20,228 @@ import {
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import * as Updates from 'expo-updates';
-import { useEffect } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Platform, StyleSheet, Text, View } from 'react-native';
 
+import { JejakWelcomeSplash } from '@/components/JejakWelcomeSplash';
+import { OnboardingSpotlightTour } from '@/components/OnboardingSpotlightTour';
+import { RetroNotificationBanner } from '@/components/RetroNotificationBanner';
 import { COLORS, FONTS } from '@/constants/theme';
 import { AlertProvider } from '@/context/AlertContext';
 import { AuthProvider, useAuth } from '@/context/AuthContext';
+import {
+  type InAppPartyNotification,
+  NotificationProvider,
+  useNotifications,
+} from '@/context/NotificationContext';
+import {
+  OnboardingTourProvider,
+  useOnboardingTour,
+} from '@/context/OnboardingTourContext';
 
 void SplashScreen.preventAutoHideAsync().catch(() => {});
 
+interface PendingNotificationTarget {
+  spotId: string;
+  partyId?: string;
+}
+
+function extractNotificationTarget(
+  response: Notifications.NotificationResponse | null | undefined
+): PendingNotificationTarget | null {
+  const data = response?.notification.request.content.data as
+    | Record<string, unknown>
+    | undefined;
+  if (!data || typeof data.spotId !== 'string' || !data.spotId.trim()) {
+    return null;
+  }
+
+  return {
+    spotId: data.spotId.trim(),
+    partyId:
+      typeof data.partyId === 'string' && data.partyId.trim().length > 0
+        ? data.partyId.trim()
+        : undefined,
+  };
+}
+
 function RootNavigator({ fontsReady }: { fontsReady: boolean }) {
-  const { session, party, isLoading } = useAuth();
+  const {
+    session,
+    party,
+    userParties,
+    switchActiveParty,
+    profile,
+    isLoading,
+    hasSeenTutorialCached,
+    tutorialCacheReady,
+    markTutorialCompleted,
+  } = useAuth();
+  const { activeBanner, dismissBanner, markAsRead } = useNotifications();
+  const {
+    welcomeSplashDone,
+    markWelcomeSplashDone,
+    tourMode,
+    autoTriggeredThisSession,
+    startAutoTour,
+    closeTour,
+  } = useOnboardingTour();
+  const [splashDismissed, setSplashDismissed] = useState(false);
+  const pendingNotificationTargetRef =
+    useRef<PendingNotificationTarget | null>(null);
+  const readyForNotificationNavRef = useRef(false);
   const segments = useSegments();
   const params = useGlobalSearchParams<{ mode?: string }>();
   const router = useRouter();
   const rootNavigationState = useRootNavigationState();
   const isNavigationReady = Boolean(rootNavigationState?.key);
+  const isIndexTabFocused = segments[0] === '(tabs)' && !segments[1];
 
   useEffect(() => {
-    if (fontsReady && !isLoading) {
+    if (fontsReady) {
       void SplashScreen.hideAsync().catch(() => {});
     }
-  }, [fontsReady, isLoading]);
+  }, [fontsReady]);
+
+  const handleSplashFinish = useCallback(() => {
+    setSplashDismissed(true);
+    markWelcomeSplashDone();
+  }, [markWelcomeSplashDone]);
+
+  useEffect(() => {
+    const shouldAutoStart =
+      welcomeSplashDone &&
+      splashDismissed &&
+      !isLoading &&
+      Boolean(session?.user) &&
+      Boolean(party) &&
+      tutorialCacheReady &&
+      !hasSeenTutorialCached &&
+      profile?.has_seen_tutorial === false &&
+      !autoTriggeredThisSession &&
+      tourMode === null &&
+      isIndexTabFocused;
+
+    if (!shouldAutoStart) {
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      startAutoTour();
+    }, 320);
+
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [
+    welcomeSplashDone,
+    splashDismissed,
+    isLoading,
+    session?.user,
+    party,
+    tutorialCacheReady,
+    hasSeenTutorialCached,
+    profile?.has_seen_tutorial,
+    autoTriggeredThisSession,
+    tourMode,
+    isIndexTabFocused,
+    startAutoTour,
+  ]);
+
+  const handleFinishTour = useCallback(() => {
+    closeTour();
+    void markTutorialCompleted();
+  }, [closeTour, markTutorialCompleted]);
+
+  const handlePressNotificationBanner = useCallback(
+    (item: InAppPartyNotification) => {
+      void Haptics.selectionAsync().catch(() => {});
+      markAsRead(item.id);
+      dismissBanner();
+      if (item.spotId) {
+        router.push({ pathname: '/spot/[id]', params: { id: item.spotId } });
+      }
+    },
+    [dismissBanner, markAsRead, router]
+  );
+
+  const isReadyForNotificationNav =
+    isNavigationReady &&
+    !isLoading &&
+    Boolean(session?.user) &&
+    Boolean(party) &&
+    splashDismissed;
+
+  const openNotificationTarget = useCallback(
+    (target: PendingNotificationTarget) => {
+      if (Platform.OS !== 'web') {
+        Notifications.clearLastNotificationResponse();
+      }
+
+      const activePartyId = party?.id;
+      const needsPartySwitch =
+        Boolean(target.partyId) &&
+        target.partyId !== activePartyId &&
+        userParties.some((p) => p.id === target.partyId);
+
+      if (needsPartySwitch && target.partyId) {
+        void switchActiveParty(target.partyId).finally(() => {
+          router.push({
+            pathname: '/spot/[id]',
+            params: { id: target.spotId },
+          });
+        });
+        return;
+      }
+
+      router.push({ pathname: '/spot/[id]', params: { id: target.spotId } });
+    },
+    [party?.id, userParties, switchActiveParty, router]
+  );
+
+  useEffect(() => {
+    readyForNotificationNavRef.current = isReadyForNotificationNav;
+    if (!isReadyForNotificationNav) {
+      return;
+    }
+
+    const pendingTarget =
+      pendingNotificationTargetRef.current ??
+      (Platform.OS !== 'web'
+        ? extractNotificationTarget(Notifications.getLastNotificationResponse())
+        : null);
+
+    if (!pendingTarget) {
+      return;
+    }
+
+    pendingNotificationTargetRef.current = null;
+    openNotificationTarget(pendingTarget);
+  }, [isReadyForNotificationNav, openNotificationTarget]);
+
+  useEffect(() => {
+    if (Platform.OS === 'web') return;
+
+    const subscription = Notifications.addNotificationResponseReceivedListener(
+      (response) => {
+        const nextTarget = extractNotificationTarget(response);
+        if (!nextTarget) {
+          return;
+        }
+
+        if (readyForNotificationNavRef.current) {
+          pendingNotificationTargetRef.current = null;
+          openNotificationTarget(nextTarget);
+        } else {
+          pendingNotificationTargetRef.current = nextTarget;
+        }
+      }
+    );
+
+    return () => {
+      subscription.remove();
+    };
+  }, [openNotificationTarget]);
 
   useEffect(() => {
     if (!isNavigationReady || isLoading) return;
@@ -47,6 +250,7 @@ function RootNavigator({ fontsReady }: { fontsReady: boolean }) {
     const authScreen = segments[1];
     const inTabsGroup = segments[0] === '(tabs)';
     const inSpotRoute = segments[0] === 'spot';
+    const inGalleryRoute = segments[0] === 'gallery';
     const isAddingParty =
       inAuthGroup && authScreen === 'party' && params.mode === 'add';
 
@@ -64,7 +268,7 @@ function RootNavigator({ fontsReady }: { fontsReady: boolean }) {
       return;
     }
 
-    if (!inTabsGroup && !isAddingParty && !inSpotRoute) {
+    if (!inTabsGroup && !isAddingParty && !inSpotRoute && !inGalleryRoute) {
       router.replace('/');
     }
   }, [
@@ -87,14 +291,41 @@ function RootNavigator({ fontsReady }: { fontsReady: boolean }) {
       >
         <Stack.Screen name="(auth)" />
         <Stack.Screen name="(tabs)" />
+        <Stack.Screen name="gallery" />
         <Stack.Screen name="spot/[id]" />
       </Stack>
 
-      {isLoading ? (
+      {isLoading && splashDismissed ? (
         <View style={[StyleSheet.absoluteFill, styles.loadingOverlay]}>
           <ActivityIndicator size="large" color={COLORS.primary} />
           <Text style={styles.loadingText}>Memuat Jejak...</Text>
         </View>
+      ) : null}
+
+      <RetroNotificationBanner
+        notification={
+          splashDismissed &&
+          Boolean(session?.user) &&
+          Boolean(party) &&
+          tourMode === null
+            ? activeBanner
+            : null
+        }
+        onPress={handlePressNotificationBanner}
+        onDismiss={dismissBanner}
+      />
+
+      <OnboardingSpotlightTour
+        visible={tourMode !== null && isIndexTabFocused && splashDismissed}
+        onComplete={handleFinishTour}
+        onSkip={handleFinishTour}
+      />
+
+      {!splashDismissed ? (
+        <JejakWelcomeSplash
+          readyToDismiss={!isLoading && isNavigationReady}
+          onFinish={handleSplashFinish}
+        />
       ) : null}
     </View>
   );
@@ -102,6 +333,7 @@ function RootNavigator({ fontsReady }: { fontsReady: boolean }) {
 
 export default function RootLayout() {
   const [fontsLoaded, fontError] = useFonts({
+    ...Ionicons.font,
     Silkscreen_400Regular,
     Silkscreen_700Bold,
     SpaceMono_400Regular,
@@ -139,8 +371,12 @@ export default function RootLayout() {
   return (
     <AlertProvider>
       <AuthProvider>
-        <StatusBar style="dark" />
-        <RootNavigator fontsReady={fontsReady} />
+        <NotificationProvider>
+          <OnboardingTourProvider>
+            <StatusBar style="dark" />
+            <RootNavigator fontsReady={fontsReady} />
+          </OnboardingTourProvider>
+        </NotificationProvider>
       </AuthProvider>
     </AlertProvider>
   );

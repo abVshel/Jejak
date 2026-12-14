@@ -1,13 +1,90 @@
 import * as Haptics from 'expo-haptics';
 import { Tabs } from 'expo-router';
 import { SymbolView } from 'expo-symbols';
+import { type ComponentProps, type ComponentRef, useCallback } from 'react';
+import { Pressable, StyleSheet } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { COLORS, FONTS } from '@/constants/theme';
+import {
+  type OnboardingTargetId,
+  useOnboardingTour,
+} from '@/context/OnboardingTourContext';
+
+type TabScreenOptionsObject = Exclude<
+  ComponentProps<typeof Tabs.Screen>['options'],
+  ((...args: never[]) => unknown) | undefined
+>;
+type TabBarButtonFn = NonNullable<TabScreenOptionsObject['tabBarButton']>;
+type TabBarButtonRenderProps = Parameters<TabBarButtonFn>[0];
+
+function MeasuredTabButton({
+  targetId,
+  buttonProps,
+}: {
+  targetId: OnboardingTargetId;
+  buttonProps: TabBarButtonRenderProps;
+}) {
+  const { registerTarget } = useOnboardingTour();
+  const {
+    onPress,
+    onLongPress,
+    testID,
+    style,
+    children,
+    accessibilityLabel,
+    'aria-label': ariaLabel,
+    'aria-selected': ariaSelected,
+  } = buttonProps;
+
+  const handleRef = useCallback(
+    (node: ComponentRef<typeof Pressable> | null) => {
+      registerTarget(targetId, node);
+    },
+    [registerTarget, targetId]
+  );
+
+  return (
+    <Pressable
+      ref={handleRef}
+      collapsable={false}
+      onPress={onPress}
+      onLongPress={onLongPress}
+      testID={testID}
+      accessibilityRole="tab"
+      accessibilityLabel={ariaLabel ?? accessibilityLabel}
+      accessibilityState={{ selected: Boolean(ariaSelected) }}
+      style={[style, styles.measuredTabButton]}
+    >
+      {children}
+    </Pressable>
+  );
+}
 
 export default function TabsLayout() {
   const insets = useSafeAreaInsets();
   const bottomPadding = Math.max(insets.bottom, 8);
+
+  const renderCaptureTabButton = useCallback(
+    (buttonProps: TabBarButtonRenderProps) => (
+      <MeasuredTabButton targetId="tab_capture" buttonProps={buttonProps} />
+    ),
+    []
+  );
+
+  const renderMapTabButton = useCallback(
+    (buttonProps: TabBarButtonRenderProps) => (
+      <MeasuredTabButton targetId="tab_map" buttonProps={buttonProps} />
+    ),
+    []
+  );
+
+  const renderProfileTabButton = useCallback(
+    (buttonProps: TabBarButtonRenderProps) => (
+      <MeasuredTabButton targetId="tab_profile" buttonProps={buttonProps} />
+    ),
+    []
+  );
 
   return (
     <Tabs
@@ -44,7 +121,7 @@ export default function TabsLayout() {
       <Tabs.Screen
         name="index"
         options={{
-          title: 'JEJAK',
+          title: 'JURNAL',
           tabBarIcon: ({ color, focused }) => (
             <SymbolView
               name={{
@@ -62,6 +139,7 @@ export default function TabsLayout() {
         name="capture"
         options={{
           title: 'JEPRET',
+          tabBarButton: renderCaptureTabButton,
           tabBarIcon: ({ color, focused }) => (
             <SymbolView
               name={{
@@ -79,6 +157,7 @@ export default function TabsLayout() {
         name="map"
         options={{
           title: 'PETA',
+          tabBarButton: renderMapTabButton,
           tabBarIcon: ({ color, focused }) => (
             <SymbolView
               name={{
@@ -96,6 +175,7 @@ export default function TabsLayout() {
         name="profile"
         options={{
           title: 'PROFIL',
+          tabBarButton: renderProfileTabButton,
           tabBarIcon: ({ color, focused }) => (
             <SymbolView
               name={{
@@ -112,3 +192,9 @@ export default function TabsLayout() {
     </Tabs>
   );
 }
+
+const styles = StyleSheet.create({
+  measuredTabButton: {
+    flex: 1,
+  },
+});

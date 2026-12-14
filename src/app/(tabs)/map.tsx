@@ -1,3 +1,4 @@
+import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
 import * as Location from 'expo-location';
 import { useFocusEffect, useRouter } from 'expo-router';
@@ -32,15 +33,24 @@ import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import { FilteredSpotImage } from '@/components/FilteredSpotImage';
 import { RetroButton } from '@/components/RetroButton';
 import { RetroCard } from '@/components/RetroCard';
-import {
-  SPOT_CATEGORIES,
-  type SpotCategory,
-} from '@/constants/spotCategories';
 import { COLORS, FONTS } from '@/constants/theme';
 import { useAlert } from '@/context/AlertContext';
 import { useAuth } from '@/context/AuthContext';
+import { withTimeout } from '@/lib/asyncTimeout';
+import {
+  calculateSequentialRouteDistanceKm,
+  formatDistanceKm,
+  hasValidCoordinates,
+} from '@/lib/geo';
 import { supabase } from '@/lib/supabase';
 import { formatRelativeTime, useMinuteTick } from '@/lib/time';
+import {
+  formatCapsuleUnlockSchedule,
+  getCleanSpotCaption,
+  isMissingUnlockAtColumnError,
+  isSpotLocked,
+  resolveSpotUnlockAt,
+} from '@/lib/timeCapsule';
 
 interface MapSpotProfile {
   username: string | null;
@@ -58,6 +68,7 @@ interface MapSpotItem {
   latitude: number;
   longitude: number;
   area_name: string | null;
+  unlock_at?: string | null;
   created_at: string;
   profiles: MapSpotProfile | MapSpotProfile[] | null;
 }
@@ -360,6 +371,7 @@ function buildLeafletMapHtml(config: InitialMapConfig): string {
       activeTileLayer.addTo(map);
 
       var spotsLayer = L.layerGroup().addTo(map);
+      var routeLayer = L.layerGroup().addTo(map);
       var markersById = {};
       var currentSpots = [];
       var selectedId = null;
@@ -456,6 +468,48 @@ function buildLeafletMapHtml(config: InitialMapConfig): string {
           }
           renderSpots();
         },
+        setRoute: function (coords, shouldFit) {
+          routeLayer.clearLayers();
+          if (!Array.isArray(coords) || coords.length < 2) {
+            return;
+          }
+          L.polyline(coords, {
+            color: '#2C2520',
+            weight: 6,
+            opacity: 0.28,
+            dashArray: '8, 6',
+            lineCap: 'round',
+            lineJoin: 'round',
+            interactive: false
+          }).addTo(routeLayer);
+          L.polyline(coords, {
+            color: '#C85A48',
+            weight: 3.5,
+            opacity: 0.95,
+            dashArray: '8, 6',
+            lineCap: 'round',
+            lineJoin: 'round',
+            interactive: false
+          }).addTo(routeLayer);
+          for (var i = 0; i < coords.length; i++) {
+            var isEndpoint = i === 0 || i === coords.length - 1;
+            L.circleMarker(coords[i], {
+              radius: isEndpoint ? 5 : 3.5,
+              color: '#2C2520',
+              weight: 2,
+              fillColor: i === 0 ? '#5B8A72' : '#E8B84B',
+              fillOpacity: 1,
+              interactive: false
+            }).addTo(routeLayer);
+          }
+          if (shouldFit) {
+            map.fitBounds(L.latLngBounds(coords), {
+              padding: [64, 64],
+              maxZoom: 15,
+              animate: true
+            });
+          }
+        },
         setSelectedSpot: function (nextSelectedId) {
           applySelectedState(nextSelectedId);
         },
@@ -500,19 +554,38 @@ const STATIC_LEAFLET_HTML = buildLeafletMapHtml({
   zoom: DEFAULT_CITY_ZOOM,
 });
 
+const MAP_SPOTS_SELECT_WITH_CAPSULE =
+  'id, party_id, user_id, place_name, caption, photo_url, category, latitude, longitude, area_name, unlock_at, created_at, profiles(username, avatar_color)';
+
+const MAP_SPOTS_SELECT_LEGACY =
+  'id, party_id, user_id, place_name, caption, photo_url, category, latitude, longitude, area_name, created_at, profiles(username, avatar_color)';
+
 async function fetchPartyMapSpots(partyId: string): Promise<{
   spots: MapSpotItem[];
   hasError: boolean;
 }> {
-  const { data, error } = await supabase
+  let { data, error } = await supabase
     .from('spots')
-    .select(
-      'id, party_id, user_id, place_name, caption, photo_url, category, latitude, longitude, area_name, created_at, profiles(username, avatar_color)'
-    )
+    .select(MAP_SPOTS_SELECT_WITH_CAPSULE)
     .eq('party_id', partyId)
     .not('latitude', 'is', null)
     .not('longitude', 'is', null)
     .order('created_at', { ascending: false });
+
+  if (error && isMissingUnlockAtColumnError(error)) {
+    const fallback = await supabase
+      .from('spots')
+      .select(MAP_SPOTS_SELECT_LEGACY)
+      .eq('party_id', partyId)
+      .not('latitude', 'is', null)
+      .not('longitude', 'is', null)
+      .order('created_at', { ascending: false });
+    data = (fallback.data ?? []).map((row) => ({
+      ...row,
+      unlock_at: null,
+    })) as unknown as typeof data;
+    error = fallback.error;
+  }
 
   if (error || !data) {
     return { spots: [], hasError: Boolean(error) };
@@ -552,9 +625,13 @@ async function fetchUserCoordinates(
       };
     }
 
-    const current = await Location.getCurrentPositionAsync({
-      accuracy: Location.Accuracy.Balanced,
-    });
+    const current = await withTimeout(
+      Location.getCurrentPositionAsync({
+        accuracy: Location.Accuracy.Balanced,
+      }),
+      10_000,
+      'GPS timeout'
+    );
 
     return {
       latitude: current.coords.latitude,
@@ -576,24 +653,26 @@ export default function MapScreen() {
 
   const webViewRef = useRef<LeafletWebViewHandle | null>(null);
   const carouselRef = useRef<FlatList<MapSpotItem> | null>(null);
+  const loadedPartyIdRef = useRef<string | null>(null);
   const lastLatestSpotIdRef = useRef<string | null>(null);
   const hasInitialFlyRef = useRef(false);
   const latestBridgeStateRef = useRef<{
     clusters: SerializedMapCluster[];
+    routeCoords: [number, number][];
     selectedKey: string | null;
     userCoords: Coordinates | null;
     initialCenter: InitialMapConfig | null;
   }>({
     clusters: [],
+    routeCoords: [],
     selectedKey: null,
     userCoords: null,
     initialCenter: null,
   });
 
   const [spots, setSpots] = useState<MapSpotItem[]>([]);
-  const [selectedCategory, setSelectedCategory] = useState<SpotCategory | null>(
-    null
-  );
+  const [selectedCategory, setSelectedCategory] = useState<string | null>(null);
+  const [routeEnabled, setRouteEnabled] = useState(false);
   const [isMapReady, setIsMapReady] = useState(false);
   const [selectedClusterId, setSelectedClusterId] = useState<string | null>(
     null
@@ -609,30 +688,76 @@ export default function MapScreen() {
   const cardTranslateY = useAnimatedValue(240);
   const cardOpacity = useAnimatedValue(0);
 
+  const customCategories = useMemo(
+    () => party?.custom_categories ?? [],
+    [party?.custom_categories]
+  );
+
+  const activeSelectedCategory = useMemo(
+    () =>
+      selectedCategory &&
+      customCategories.some((item) => item.id === selectedCategory)
+        ? selectedCategory
+        : null,
+    [selectedCategory, customCategories]
+  );
+
   const filteredSpots = useMemo(() => {
-    if (!selectedCategory) return spots;
-    return spots.filter((spot) => spot.category === selectedCategory);
-  }, [spots, selectedCategory]);
+    if (!activeSelectedCategory) return spots;
+    return spots.filter((spot) => spot.category === activeSelectedCategory);
+  }, [spots, activeSelectedCategory]);
 
   const spotClusters = useMemo(
     () => groupSpotsIntoClusters(filteredSpots),
     [filteredSpots]
+  );
+
+  const chronologicalRouteSpots = useMemo(() => {
+    return filteredSpots
+      .filter(
+        (spot) =>
+          !isSpotLocked(resolveSpotUnlockAt(spot), nowMs) &&
+          hasValidCoordinates(spot.latitude, spot.longitude)
+      )
+      .sort(
+        (a, b) =>
+          new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+      );
+  }, [filteredSpots, nowMs]);
+
+  const hasRouteData = chronologicalRouteSpots.length >= 2;
+  const routeCoordinates = useMemo<[number, number][]>(
+    () =>
+      routeEnabled && hasRouteData
+        ? chronologicalRouteSpots.map((spot) => [spot.latitude, spot.longitude])
+        : [],
+    [routeEnabled, hasRouteData, chronologicalRouteSpots]
+  );
+  const routeDistanceKm = useMemo(
+    () =>
+      hasRouteData
+        ? calculateSequentialRouteDistanceKm(chronologicalRouteSpots)
+        : 0,
+    [hasRouteData, chronologicalRouteSpots]
   );
   const serializedClusters = useMemo<SerializedMapCluster[]>(
     () =>
       spotClusters.map((cluster) => {
         const leadSpot = cluster.spots[0];
         const author = getSpotAuthor(leadSpot);
+        const leadLocked = isSpotLocked(resolveSpotUnlockAt(leadSpot), nowMs);
         return {
           id: cluster.id,
-          placeName: leadSpot.place_name,
+          placeName: leadLocked ? 'Kapsul Waktu Rahasia' : leadSpot.place_name,
           latitude: cluster.latitude,
           longitude: cluster.longitude,
-          color: author?.avatar_color || COLORS.primary,
+          color: leadLocked
+            ? '#E8B84B'
+            : author?.avatar_color || COLORS.primary,
           count: cluster.spots.length,
         };
       }),
-    [spotClusters]
+    [spotClusters, nowMs]
   );
   const selectedCluster = useMemo(
     () =>
@@ -649,6 +774,10 @@ export default function MapScreen() {
       ? Math.min(activeSlideIndex, clusterSpots.length - 1)
       : 0;
   const activeSpot = clusterSpots[safeSlideIndex] ?? null;
+  const activeSpotUnlockAt = activeSpot ? resolveSpotUnlockAt(activeSpot) : null;
+  const isActiveSpotLocked = activeSpot
+    ? isSpotLocked(activeSpotUnlockAt, nowMs)
+    : false;
 
   const runMapScript = useCallback((scriptBody: string) => {
     webViewRef.current?.injectJavaScript(`(function(){${scriptBody}})();true;`);
@@ -660,6 +789,7 @@ export default function MapScreen() {
       const parts = [
         'if(window.__jejakMap){',
         `window.__jejakMap.setSpots(${JSON.stringify(state.clusters)});`,
+        `window.__jejakMap.setRoute(${JSON.stringify(state.routeCoords)},false);`,
         `window.__jejakMap.setSelectedSpot(${JSON.stringify(state.selectedKey)});`,
       ];
 
@@ -684,8 +814,28 @@ export default function MapScreen() {
 
   useFocusEffect(
     useCallback(() => {
-      if (!partyId) return;
+      if (!partyId) {
+        loadedPartyIdRef.current = null;
+        lastLatestSpotIdRef.current = null;
+        hasInitialFlyRef.current = false;
+        setSpots([]);
+        setSelectedClusterId(null);
+        setSelectedCategory(null);
+        setActiveSlideIndex(0);
+        return;
+      }
+
       let cancelled = false;
+      const isPartyChange = loadedPartyIdRef.current !== partyId;
+      if (isPartyChange) {
+        loadedPartyIdRef.current = partyId;
+        lastLatestSpotIdRef.current = null;
+        hasInitialFlyRef.current = false;
+        setSpots([]);
+        setSelectedClusterId(null);
+        setSelectedCategory(null);
+        setActiveSlideIndex(0);
+      }
 
       void (async () => {
         const [{ spots: nextSpots, hasError }, nextUserCoords] =
@@ -777,6 +927,14 @@ export default function MapScreen() {
   }, [isMapReady, serializedClusters, runMapScript]);
 
   useEffect(() => {
+    latestBridgeStateRef.current.routeCoords = routeCoordinates;
+    if (!isMapReady) return;
+    runMapScript(
+      `window.__jejakMap&&window.__jejakMap.setRoute(${JSON.stringify(routeCoordinates)},false);`
+    );
+  }, [isMapReady, routeCoordinates, runMapScript]);
+
+  useEffect(() => {
     latestBridgeStateRef.current.selectedKey = selectedClusterKey;
     if (!isMapReady) return;
     runMapScript(
@@ -798,7 +956,7 @@ export default function MapScreen() {
     cardTranslateY.setValue(240);
     cardOpacity.setValue(0);
 
-    Animated.parallel([
+    const cardAnimation = Animated.parallel([
       Animated.spring(cardTranslateY, {
         toValue: 0,
         useNativeDriver: Platform.OS !== 'web',
@@ -810,19 +968,41 @@ export default function MapScreen() {
         duration: 180,
         useNativeDriver: Platform.OS !== 'web',
       }),
-    ]).start();
+    ]);
+
+    cardAnimation.start();
+    return () => {
+      cardAnimation.stop();
+    };
   }, [selectedClusterKey, cardTranslateY, cardOpacity]);
 
   const handleSelectCategory = useCallback(
-    (nextCategory: SpotCategory | null) => {
-      if (selectedCategory === nextCategory) return;
+    (nextCategory: string | null) => {
+      if (activeSelectedCategory === nextCategory) return;
       void Haptics.selectionAsync().catch(() => {});
       setSelectedCategory(nextCategory);
       setSelectedClusterId(null);
       setActiveSlideIndex(0);
     },
-    [selectedCategory]
+    [activeSelectedCategory]
   );
+
+  const handleToggleRoute = useCallback(() => {
+    void Haptics.selectionAsync().catch(() => {});
+    setRouteEnabled((prev) => {
+      const next = !prev;
+      if (next && chronologicalRouteSpots.length >= 2 && isMapReady) {
+        const nextCoords = chronologicalRouteSpots.map((spot) => [
+          spot.latitude,
+          spot.longitude,
+        ]);
+        runMapScript(
+          `window.__jejakMap&&window.__jejakMap.setRoute(${JSON.stringify(nextCoords)},true);`
+        );
+      }
+      return next;
+    });
+  }, [chronologicalRouteSpots, isMapReady, runMapScript]);
 
   const handleClosePreview = () => {
     if (!selectedClusterId) return;
@@ -868,7 +1048,7 @@ export default function MapScreen() {
   );
 
   const handleOpenInMaps = useCallback(async () => {
-    if (!activeSpot) return;
+    if (!activeSpot || isActiveSpotLocked) return;
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
 
     const mapsUrl = `https://www.google.com/maps/search/?api=1&query=${activeSpot.latitude},${activeSpot.longitude}`;
@@ -883,7 +1063,7 @@ export default function MapScreen() {
         message: 'Aplikasi peta tidak bisa dibuka di perangkat ini.',
       });
     }
-  }, [activeSpot, showAlert]);
+  }, [activeSpot, isActiveSpotLocked, showAlert]);
 
   const handleWebViewMessage = (event: WebViewMessageEvent) => {
     try {
@@ -969,9 +1149,13 @@ export default function MapScreen() {
         return;
       }
 
-      const current = await Location.getCurrentPositionAsync({
-        accuracy: Location.Accuracy.Balanced,
-      });
+      const current = await withTimeout(
+        Location.getCurrentPositionAsync({
+          accuracy: Location.Accuracy.Balanced,
+        }),
+        10_000,
+        'GPS timeout'
+      );
 
       const nextCoords: Coordinates = {
         latitude: current.coords.latitude,
@@ -1096,52 +1280,114 @@ export default function MapScreen() {
           contentContainerStyle={styles.categoryFilterRow}
         >
           <Pressable
-            onPress={() => handleSelectCategory(null)}
+            onPress={handleToggleRoute}
             accessibilityRole="button"
-            accessibilityLabel="Tampilkan semua kategori"
+            accessibilityLabel={
+              routeEnabled
+                ? 'Matikan garis rute antar-spot'
+                : 'Aktifkan garis rute antar-spot'
+            }
             style={({ pressed }) => [
-              styles.categoryFilterChip,
-              selectedCategory === null && styles.categoryFilterChipActive,
+              styles.routeToggleChip,
+              routeEnabled && styles.routeToggleChipActive,
               pressed && styles.closeButtonPressed,
             ]}
           >
+            <Ionicons
+              name="trail-sign-outline"
+              size={13}
+              color={routeEnabled ? '#FFFDF8' : COLORS.ink}
+            />
             <Text
               style={[
-                styles.categoryFilterText,
-                selectedCategory === null && styles.categoryFilterTextActive,
+                styles.routeToggleText,
+                routeEnabled && styles.routeToggleTextActive,
               ]}
             >
-              Semua
+              {routeEnabled ? 'RUTE: ON' : 'RUTE: OFF'}
             </Text>
           </Pressable>
 
-          {SPOT_CATEGORIES.map((category) => {
-            const isActive = selectedCategory === category.id;
-            return (
+          {customCategories.length > 0 ? (
+            <>
               <Pressable
-                key={category.id}
-                onPress={() => handleSelectCategory(category.id)}
+                onPress={() => handleSelectCategory(null)}
                 accessibilityRole="button"
-                accessibilityLabel={`Filter kategori ${category.label}`}
+                accessibilityLabel="Tampilkan semua kategori"
                 style={({ pressed }) => [
                   styles.categoryFilterChip,
-                  isActive && styles.categoryFilterChipActive,
+                  activeSelectedCategory === null &&
+                    styles.categoryFilterChipActive,
                   pressed && styles.closeButtonPressed,
                 ]}
               >
-                <Text style={styles.categoryFilterEmoji}>
-                  {category.emoji}
+                <Text
+                  style={[
+                    styles.categoryFilterText,
+                    activeSelectedCategory === null &&
+                      styles.categoryFilterTextActive,
+                  ]}
+                >
+                  SEMUA
                 </Text>
               </Pressable>
-            );
-          })}
+
+              {customCategories.map((category) => {
+                const isActive = activeSelectedCategory === category.id;
+                return (
+                  <Pressable
+                    key={category.id}
+                    onPress={() => handleSelectCategory(category.id)}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Filter kategori ${category.label}`}
+                    style={({ pressed }) => [
+                      styles.categoryFilterChip,
+                      isActive && styles.categoryFilterChipActive,
+                      pressed && styles.closeButtonPressed,
+                    ]}
+                  >
+                    <Text style={styles.categoryFilterEmoji}>
+                      {category.emoji}
+                    </Text>
+                    <Text
+                      style={[
+                        styles.categoryFilterText,
+                        isActive && styles.categoryFilterTextActive,
+                      ]}
+                    >
+                      {category.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </>
+          ) : null}
         </ScrollView>
+
+        {routeEnabled ? (
+          <View pointerEvents="none" style={styles.routeSummaryRow}>
+            <View style={styles.routeSummaryWrapper}>
+              <View pointerEvents="none" style={styles.pillShadow} />
+              <View style={styles.routeSummaryPill}>
+                <Ionicons name="navigate" size={12} color="#C85A48" />
+                <Text style={styles.routeSummaryText} numberOfLines={1}>
+                  {hasRouteData
+                    ? `Jejak Rute: ${formatDistanceKm(routeDistanceKm)} • ${chronologicalRouteSpots.length} Titik`
+                    : 'Minimal 2 spot terbuka untuk menampilkan rute'}
+                </Text>
+              </View>
+            </View>
+          </View>
+        ) : null}
       </View>
 
       {mapNotice ? (
         <View
           pointerEvents="none"
-          style={[styles.noticeContainer, { top: insets.top + 108 }]}
+          style={[
+            styles.noticeContainer,
+            { top: insets.top + (routeEnabled ? 148 : 108) },
+          ]}
         >
           <View style={styles.noticePill}>
             <Text style={styles.noticeText}>{mapNotice}</Text>
@@ -1252,26 +1498,49 @@ export default function MapScreen() {
                     slideAuthor?.username?.trim() || 'Penjelajah';
                   const slideAvatarColor =
                     slideAuthor?.avatar_color || COLORS.primary;
-                  const slideCaption = item.caption?.trim() ?? '';
+                  const slideUnlockAt = resolveSpotUnlockAt(item);
+                  const slideLocked = isSpotLocked(slideUnlockAt, nowMs);
+                  const slideCaption = slideLocked
+                    ? slideUnlockAt
+                      ? formatCapsuleUnlockSchedule(slideUnlockAt, nowMs)
+                      : 'Terkunci'
+                    : getCleanSpotCaption(item.caption);
 
                   return (
                     <View
                       style={[styles.previewSlide, { width: carouselWidth }]}
                     >
                       <View style={styles.previewRow}>
-                        <FilteredSpotImage
-                          uri={item.photo_url}
-                          style={styles.previewThumb}
-                          contentFit="cover"
-                          transition={180}
-                        />
+                        {slideLocked ? (
+                          <View style={styles.previewLockedThumb}>
+                            <View style={styles.previewLockedInner}>
+                              <Text style={styles.previewLockedIcon}>⏳</Text>
+                              <Text style={styles.previewLockedBadge}>
+                                KAPSUL
+                              </Text>
+                            </View>
+                          </View>
+                        ) : (
+                          <FilteredSpotImage
+                            uri={item.photo_url}
+                            style={styles.previewThumb}
+                            contentFit="cover"
+                            transition={180}
+                          />
+                        )}
 
                         <View style={styles.previewInfo}>
                           <Text style={styles.previewTitle} numberOfLines={1}>
-                            {item.place_name}
+                            {slideLocked
+                              ? 'Kapsul Waktu Rahasia'
+                              : item.place_name}
                           </Text>
 
-                          {item.area_name ? (
+                          {slideLocked ? (
+                            <Text style={styles.previewLockedArea} numberOfLines={1}>
+                              🔒 Foto & lokasi masih disegel
+                            </Text>
+                          ) : item.area_name ? (
                             <Text style={styles.previewArea} numberOfLines={1}>
                               📍 {item.area_name}
                             </Text>
@@ -1290,7 +1559,11 @@ export default function MapScreen() {
                             <View
                               style={[
                                 styles.previewAuthorDot,
-                                { backgroundColor: slideAvatarColor },
+                                {
+                                  backgroundColor: slideLocked
+                                    ? '#E8B84B'
+                                    : slideAvatarColor,
+                                },
                               ]}
                             />
                             <Text
@@ -1298,7 +1571,9 @@ export default function MapScreen() {
                               numberOfLines={1}
                             >
                               {slideAuthorName} •{' '}
-                              {formatRelativeTime(item.created_at, nowMs)}
+                              {slideLocked
+                                ? 'Kapsul Waktu'
+                                : formatRelativeTime(item.created_at, nowMs)}
                             </Text>
                           </View>
                         </View>
@@ -1330,26 +1605,39 @@ export default function MapScreen() {
               </View>
             ) : null}
 
-            <Pressable
-              onPress={() => void handleOpenInMaps()}
-              accessibilityRole="button"
-              accessibilityLabel={`Buka lokasi ${activeSpot.place_name} di Maps`}
-              style={({ pressed }) => [
-                styles.openMapsButton,
-                pressed && styles.openMapsButtonPressed,
-              ]}
-            >
-              <SymbolView
-                name={{
-                  ios: 'location.fill',
-                  android: 'directions',
-                  web: 'directions',
-                }}
-                size={15}
-                tintColor={COLORS.ink}
-              />
-              <Text style={styles.openMapsButtonText}>BUKA DI MAPS</Text>
-            </Pressable>
+            {isActiveSpotLocked ? (
+              <View style={styles.lockedMapsNotice}>
+                <Text
+                  style={styles.lockedMapsNoticeText}
+                  numberOfLines={1}
+                  adjustsFontSizeToFit
+                  minimumFontScale={0.78}
+                >
+                  ⏳ TERKUNCI • DIBUKA SAAT WAKTUNYA TIBA
+                </Text>
+              </View>
+            ) : (
+              <Pressable
+                onPress={() => void handleOpenInMaps()}
+                accessibilityRole="button"
+                accessibilityLabel={`Buka lokasi ${activeSpot.place_name} di Maps`}
+                style={({ pressed }) => [
+                  styles.openMapsButton,
+                  pressed && styles.openMapsButtonPressed,
+                ]}
+              >
+                <SymbolView
+                  name={{
+                    ios: 'location.fill',
+                    android: 'directions',
+                    web: 'directions',
+                  }}
+                  size={15}
+                  tintColor={COLORS.ink}
+                />
+                <Text style={styles.openMapsButtonText}>BUKA DI MAPS</Text>
+              </Pressable>
+            )}
           </RetroCard>
         </Animated.View>
       ) : filteredSpots.length === 0 ? (
@@ -1357,20 +1645,20 @@ export default function MapScreen() {
           <RetroCard style={styles.emptyCard}>
             <View style={styles.emptyBody}>
               <Text style={styles.emptyText}>
-                {selectedCategory
+                {activeSelectedCategory
                   ? 'Belum ada spot untuk kategori ini.'
                   : 'Peta masih kosong. Jepret tempat nongkrong pertamamu untuk membuka wilayah baru!'}
               </Text>
               <RetroButton
-                title={selectedCategory ? 'LIHAT SEMUA' : 'JEPRET SEKARANG'}
+                title={activeSelectedCategory ? 'LIHAT SEMUA' : 'JEPRET SEKARANG'}
                 onPress={() => {
-                  if (selectedCategory) {
+                  if (activeSelectedCategory) {
                     handleSelectCategory(null);
                   } else {
                     router.navigate('/capture');
                   }
                 }}
-                variant={selectedCategory ? 'gold' : 'primary'}
+                variant={activeSelectedCategory ? 'gold' : 'primary'}
                 size="sm"
                 style={styles.emptyButton}
               />
@@ -1424,6 +1712,8 @@ const styles = StyleSheet.create({
     paddingVertical: 1,
   },
   categoryFilterChip: {
+    flexDirection: 'row',
+    gap: 5,
     backgroundColor: 'rgba(255, 253, 249, 0.95)',
     borderWidth: 2,
     borderColor: COLORS.ink,
@@ -1449,7 +1739,57 @@ const styles = StyleSheet.create({
     fontSize: 14,
     lineHeight: 17,
   },
+  routeToggleChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: 'rgba(255, 253, 249, 0.96)',
+    borderWidth: 2,
+    borderColor: COLORS.ink,
+    borderRadius: 999,
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+  },
+  routeToggleChipActive: {
+    backgroundColor: '#C85A48',
+  },
+  routeToggleText: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 10,
+    color: COLORS.ink,
+    includeFontPadding: false,
+  },
+  routeToggleTextActive: {
+    color: '#FFFDF8',
+  },
+  routeSummaryRow: {
+    alignItems: 'flex-start',
+  },
+  routeSummaryWrapper: {
+    position: 'relative',
+    paddingRight: 3,
+    paddingBottom: 3,
+    maxWidth: '100%',
+  },
+  routeSummaryPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#FAF6EE',
+    borderWidth: 2,
+    borderColor: '#2C2520',
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  routeSummaryText: {
+    fontFamily: FONTS.monoBold,
+    fontSize: 11,
+    color: '#2C2520',
+    flexShrink: 1,
+  },
   titlePillWrapper: {
+    flexShrink: 1,
     position: 'relative',
     paddingRight: 3,
     paddingBottom: 3,
@@ -1494,6 +1834,7 @@ const styles = StyleSheet.create({
     color: COLORS.surface,
   },
   locateButtonWrapper: {
+    flexShrink: 0,
     position: 'relative',
     paddingRight: 3,
     paddingBottom: 3,
@@ -1621,6 +1962,40 @@ const styles = StyleSheet.create({
     borderColor: COLORS.ink,
     backgroundColor: COLORS.surfaceMuted,
   },
+  previewLockedThumb: {
+    width: 92,
+    height: 92,
+    borderRadius: 8,
+    borderWidth: 2,
+    borderColor: '#2C2520',
+    backgroundColor: '#2C2520',
+    padding: 4,
+  },
+  previewLockedInner: {
+    flex: 1,
+    borderRadius: 5,
+    borderWidth: 1.2,
+    borderStyle: 'dashed',
+    borderColor: 'rgba(232, 184, 75, 0.55)',
+    backgroundColor: '#1E1815',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+  },
+  previewLockedIcon: {
+    fontSize: 22,
+  },
+  previewLockedBadge: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 7.5,
+    color: '#E8B84B',
+    includeFontPadding: false,
+  },
+  previewLockedArea: {
+    fontFamily: FONTS.monoBold,
+    fontSize: 11,
+    color: COLORS.inkMuted,
+  },
   previewInfo: {
     flex: 1,
     justifyContent: 'space-between',
@@ -1719,6 +2094,22 @@ const styles = StyleSheet.create({
     fontFamily: FONTS.pixelBold,
     fontSize: 11,
     color: COLORS.ink,
+    includeFontPadding: false,
+  },
+  lockedMapsNotice: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#2C2520',
+    borderWidth: 2,
+    borderColor: COLORS.ink,
+    borderRadius: 10,
+    paddingVertical: 10,
+    paddingHorizontal: 10,
+  },
+  lockedMapsNoticeText: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 9,
+    color: '#E8B84B',
     includeFontPadding: false,
   },
   emptyCard: {

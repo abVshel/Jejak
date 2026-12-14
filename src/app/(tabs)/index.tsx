@@ -1,7 +1,15 @@
+import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { SymbolView } from 'expo-symbols';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  type ComponentRef,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   ActivityIndicator,
   Animated,
@@ -39,21 +47,37 @@ import {
   VIBE_STATUS_OPTIONS,
   type VibeStatusInput,
 } from '@/context/AuthContext';
+import {
+  useNotifications,
+  type InAppPartyNotification,
+} from '@/context/NotificationContext';
+import { useOnboardingTour } from '@/context/OnboardingTourContext';
+import { sendSpotReactionPushNotification } from '@/lib/sendPartyPushNotification';
+import {
+  isMissingParentIdColumnError,
+  removeCommentBranch,
+} from '@/lib/commentThreading';
+import { fetchSpotTagsMap } from '@/lib/galleryShelf';
+import {
+  getQueuedOfflineSpots,
+  syncOfflineSpotQueue,
+} from '@/lib/offlineSpotQueue';
+import { isMissingEquippedStampColumnError } from '@/lib/passportStamps';
 import { extractSpotStoragePath } from '@/lib/spotStorage';
-import { supabase } from '@/lib/supabase';
+import {
+  createUniqueRealtimeChannel,
+  releaseRealtimeChannel,
+  supabase,
+} from '@/lib/supabase';
 import { formatRelativeTime, useMinuteTick } from '@/lib/time';
+import {
+  getCleanSpotCaption,
+  isMissingUnlockAtColumnError,
+  isSpotLocked,
+  resolveSpotUnlockAt,
+} from '@/lib/timeCapsule';
 
 const DEFAULT_MAX_PARTY_MEMBERS = 5;
-const MAX_IN_APP_NOTIFICATIONS = 15;
-
-interface InAppPartyNotification {
-  id: string;
-  partyId: string;
-  type: 'spot' | 'comment';
-  message: string;
-  createdAt: string;
-  read: boolean;
-}
 
 function AvatarWithVibeBubble({
   avatarId,
@@ -110,23 +134,94 @@ function SpotSeparator() {
   return <View style={styles.itemSeparator} />;
 }
 
+function buildPartySpotsSelectQuery(options: {
+  hasUnlockAt: boolean;
+  hasEquippedStamp: boolean;
+  hasParentId: boolean;
+}): string {
+  const columns = [
+    'id',
+    'party_id',
+    'user_id',
+    'place_name',
+    'caption',
+    'photo_url',
+    'category',
+    'latitude',
+    'longitude',
+    'area_name',
+    ...(options.hasUnlockAt ? ['unlock_at'] : []),
+    'created_at',
+    options.hasEquippedStamp
+      ? 'profiles(username, avatar_color, avatar_url, equipped_stamp)'
+      : 'profiles(username, avatar_color, avatar_url)',
+    'spot_reactions(id, user_id, emoji)',
+    options.hasParentId
+      ? 'spot_comments(id, spot_id, user_id, parent_id, content, created_at, profiles(username, avatar_color, avatar_url))'
+      : 'spot_comments(id, spot_id, user_id, content, created_at, profiles(username, avatar_color, avatar_url))',
+  ];
+  return columns.join(', ');
+}
+
 async function fetchSpotsForParty(partyId: string): Promise<{
   data: SpotItem[];
   hasError: boolean;
 }> {
-  const { data, error } = await supabase
-    .from('spots')
-    .select(
-      'id, party_id, user_id, place_name, caption, photo_url, category, latitude, longitude, area_name, created_at, profiles(username, avatar_color, avatar_url), spot_reactions(id, user_id, emoji), spot_comments(id, spot_id, user_id, content, created_at, profiles(username, avatar_color, avatar_url))'
-    )
-    .eq('party_id', partyId)
-    .order('created_at', { ascending: false });
+  let hasUnlockAt = true;
+  let hasEquippedStamp = true;
+  let hasParentId = true;
 
-  if (error || !data) {
-    return { data: [], hasError: Boolean(error) };
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const query = buildPartySpotsSelectQuery({
+      hasUnlockAt,
+      hasEquippedStamp,
+      hasParentId,
+    });
+    const { data, error } = await supabase
+      .from('spots')
+      .select(query)
+      .eq('party_id', partyId)
+      .order('created_at', { ascending: false });
+
+    if (!error && data) {
+      const baseSpots = hasUnlockAt
+        ? (data as unknown as SpotItem[])
+        : ((data as unknown as Record<string, unknown>[]).map((row) => ({
+            ...row,
+            unlock_at: null,
+          })) as unknown as SpotItem[]);
+      const tagsMap = await fetchSpotTagsMap(baseSpots.map((s) => s.id));
+      const withTags = baseSpots.map((spot) => ({
+        ...spot,
+        tags: tagsMap.get(spot.id) ?? [],
+      }));
+      return { data: withTags, hasError: false };
+    }
+
+    let handled = false;
+    if (error && hasUnlockAt && isMissingUnlockAtColumnError(error)) {
+      hasUnlockAt = false;
+      handled = true;
+    }
+    if (
+      error &&
+      hasEquippedStamp &&
+      isMissingEquippedStampColumnError(error)
+    ) {
+      hasEquippedStamp = false;
+      handled = true;
+    }
+    if (error && hasParentId && isMissingParentIdColumnError(error)) {
+      hasParentId = false;
+      handled = true;
+    }
+
+    if (!handled) {
+      return { data: [], hasError: true };
+    }
   }
 
-  return { data: data as SpotItem[], hasError: false };
+  return { data: [], hasError: true };
 }
 
 export default function QuestLogScreen() {
@@ -143,8 +238,39 @@ export default function QuestLogScreen() {
     updateMyVibe,
     beginSelfPartyExit,
     clearSelfPartyExit,
-    signOut,
   } = useAuth();
+  const { registerTarget, registerPrepareFeed } = useOnboardingTour();
+  const flatListRef = useRef<FlatList<SpotItem> | null>(null);
+
+  useEffect(() => {
+    registerPrepareFeed(() => {
+      flatListRef.current?.scrollToOffset({ offset: 0, animated: false });
+    });
+    return () => {
+      registerPrepareFeed(null);
+    };
+  }, [registerPrepareFeed]);
+
+  const handleAvatarTargetRef = useCallback(
+    (node: ComponentRef<typeof Pressable> | null) => {
+      registerTarget('quest_avatar', node);
+    },
+    [registerTarget]
+  );
+
+  const handleMembersTargetRef = useCallback(
+    (node: ComponentRef<typeof Pressable> | null) => {
+      registerTarget('quest_members', node);
+    },
+    [registerTarget]
+  );
+
+  const handleFilterAllTargetRef = useCallback(
+    (node: ComponentRef<typeof Pressable> | null) => {
+      registerTarget('quest_filter_all', node);
+    },
+    [registerTarget]
+  );
   const partyId = party?.id ?? null;
   const isLeader = Boolean(party && user && party.created_by === user.id);
   const nowMs = useMinuteTick();
@@ -155,7 +281,6 @@ export default function QuestLogScreen() {
   const [feedError, setFeedError] = useState<string | null>(null);
   const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
   const [showMembers, setShowMembers] = useState(false);
-  const [signingOut, setSigningOut] = useState(false);
   const [deletingSpotId, setDeletingSpotId] = useState<string | null>(null);
   const [kickingUserId, setKickingUserId] = useState<string | null>(null);
   const [partyActionLoading, setPartyActionLoading] = useState(false);
@@ -164,29 +289,89 @@ export default function QuestLogScreen() {
   const [savingVibe, setSavingVibe] = useState(false);
   const [partySwitcherVisible, setPartySwitcherVisible] = useState(false);
   const [switchingPartyId, setSwitchingPartyId] = useState<string | null>(null);
-  const [allPartyNotifications, setAllPartyNotifications] = useState<
-    InAppPartyNotification[]
-  >([]);
   const [bellModalVisible, setBellModalVisible] = useState(false);
+
+  const {
+    notifications: partyNotifications,
+    unreadCount: unreadNotificationsCount,
+    markAsRead: markNotificationRead,
+    markAllAsRead: markAllNotificationsRead,
+  } = useNotifications();
 
   const [editingSpot, setEditingSpot] = useState<SpotItem | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
+  const [pendingOfflineCount, setPendingOfflineCount] = useState(0);
+  const [syncingOfflineQueue, setSyncingOfflineQueue] = useState(false);
 
   const inFlightReactionsRef = useRef<Set<string>>(new Set());
   const loadedPartyIdRef = useRef<string | null>(null);
-  const spotsRef = useRef<SpotItem[]>(spots);
-  const partyMembersRef = useRef<PartyMember[]>(partyMembers);
+  const partyNavTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const vibeModalScale = useAnimatedValue(0.9);
   const switcherModalScale = useAnimatedValue(0.9);
   const bellModalScale = useAnimatedValue(0.9);
 
   useEffect(() => {
-    spotsRef.current = spots;
-  }, [spots]);
+    return () => {
+      if (partyNavTimerRef.current) {
+        clearTimeout(partyNavTimerRef.current);
+        partyNavTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
-    partyMembersRef.current = partyMembers;
-  }, [partyMembers]);
+    if (!partyId || !user?.id) return;
+
+    let isActive = true;
+    const channel = createUniqueRealtimeChannel(
+      `party-feed-comments-${partyId}`
+    );
+
+    channel
+      .on(
+        'postgres_changes',
+        {
+          event: 'DELETE',
+          schema: 'public',
+          table: 'spot_comments',
+        },
+        (payload) => {
+          if (!isActive) return;
+          const oldRecord = payload.old as { id?: unknown } | null;
+          const deletedId =
+            typeof oldRecord?.id === 'string' ? oldRecord.id : null;
+          if (!deletedId) return;
+
+          setSpots((prev) => {
+            let changed = false;
+            const next = prev.map((spotItem) => {
+              const currentComments = spotItem.spot_comments ?? [];
+              if (currentComments.length === 0) return spotItem;
+
+              const nextComments = removeCommentBranch(
+                currentComments,
+                deletedId
+              );
+              if (nextComments.length === currentComments.length) {
+                return spotItem;
+              }
+              changed = true;
+              return {
+                ...spotItem,
+                spot_comments: nextComments,
+              };
+            });
+            return changed ? next : prev;
+          });
+        }
+      )
+      .subscribe();
+
+    return () => {
+      isActive = false;
+      releaseRealtimeChannel(channel);
+    };
+  }, [partyId, user?.id]);
 
   useEffect(() => {
     if (!bellModalVisible) return;
@@ -198,133 +383,6 @@ export default function QuestLogScreen() {
       bounciness: 10,
     }).start();
   }, [bellModalVisible, bellModalScale]);
-
-  useEffect(() => {
-    if (!partyId || !user?.id) {
-      return;
-    }
-
-    const currentUserId = user.id;
-
-    const channel = supabase
-      .channel(`kabar-party-${partyId}-${currentUserId}`)
-      .on(
-        'postgres_changes',
-        {
-          event: 'INSERT',
-          schema: 'public',
-          table: 'spots',
-          filter: `party_id=eq.${partyId}`,
-        },
-        (payload) => {
-          const newSpot = payload.new as {
-            id?: string;
-            user_id?: string;
-            place_name?: string;
-            created_at?: string;
-          } | null;
-
-          if (!newSpot?.id || newSpot.user_id === currentUserId) {
-            return;
-          }
-
-          const authorName =
-            partyMembersRef.current
-              .find((m) => m.user_id === newSpot.user_id)
-              ?.profile?.username?.trim() || 'Teman party';
-          const notifId = `spot-${newSpot.id}`;
-          const nextItem: InAppPartyNotification = {
-            id: notifId,
-            partyId,
-            type: 'spot',
-            message: `${authorName} menandai jejak baru di ${newSpot.place_name?.trim() || 'tempat baru'}.`,
-            createdAt: newSpot.created_at || new Date().toISOString(),
-            read: false,
-          };
-
-          setAllPartyNotifications((prev) => {
-            const currentList = [
-              nextItem,
-              ...prev.filter(
-                (item) => item.partyId === partyId && item.id !== notifId
-              ),
-            ].slice(0, MAX_IN_APP_NOTIFICATIONS);
-            const otherParties = prev.filter(
-              (item) => item.partyId !== partyId
-            );
-            return [...currentList, ...otherParties];
-          });
-        }
-      )
-      .on(
-        'postgres_changes',
-        {
-          event: 'INSERT',
-          schema: 'public',
-          table: 'spot_comments',
-        },
-        (payload) => {
-          const newComment = payload.new as {
-            id?: string;
-            spot_id?: string;
-            user_id?: string;
-            content?: string;
-            created_at?: string;
-          } | null;
-
-          if (
-            !newComment?.id ||
-            !newComment.spot_id ||
-            newComment.user_id === currentUserId
-          ) {
-            return;
-          }
-
-          const targetSpot = spotsRef.current.find(
-            (s) => s.id === newComment.spot_id
-          );
-          if (
-            !targetSpot ||
-            targetSpot.party_id !== partyId ||
-            targetSpot.user_id !== currentUserId
-          ) {
-            return;
-          }
-
-          const commenterName =
-            partyMembersRef.current
-              .find((m) => m.user_id === newComment.user_id)
-              ?.profile?.username?.trim() || 'Teman party';
-          const notifId = `comment-${newComment.id}`;
-          const nextItem: InAppPartyNotification = {
-            id: notifId,
-            partyId,
-            type: 'comment',
-            message: `${commenterName} membalas di "${targetSpot.place_name}": "${newComment.content?.trim() ?? ''}"`,
-            createdAt: newComment.created_at || new Date().toISOString(),
-            read: false,
-          };
-
-          setAllPartyNotifications((prev) => {
-            const currentList = [
-              nextItem,
-              ...prev.filter(
-                (item) => item.partyId === partyId && item.id !== notifId
-              ),
-            ].slice(0, MAX_IN_APP_NOTIFICATIONS);
-            const otherParties = prev.filter(
-              (item) => item.partyId !== partyId
-            );
-            return [...currentList, ...otherParties];
-          });
-        }
-      )
-      .subscribe();
-
-    return () => {
-      void supabase.removeChannel(channel);
-    };
-  }, [partyId, user?.id]);
 
   useEffect(() => {
     if (!vibeModalVisible) return;
@@ -348,14 +406,84 @@ export default function QuestLogScreen() {
     }).start();
   }, [partySwitcherVisible, switcherModalScale]);
 
+  const syncOfflineQueueAndRefresh = useCallback(
+    async (options?: { silent?: boolean }) => {
+      const uid = user?.id;
+      if (!partyId || !uid) {
+        setPendingOfflineCount(0);
+        return;
+      }
+
+      const queued = await getQueuedOfflineSpots(uid, partyId);
+      setPendingOfflineCount(queued.length);
+      if (queued.length === 0) return;
+
+      setSyncingOfflineQueue(true);
+      try {
+        const result = await syncOfflineSpotQueue({
+          userId: uid,
+          partyId,
+        });
+        setPendingOfflineCount(result.remainingCount);
+
+        if (result.uploadedCount > 0) {
+          void Haptics.notificationAsync(
+            Haptics.NotificationFeedbackType.Success
+          ).catch(() => {});
+          const refreshed = await fetchSpotsForParty(partyId);
+          if (!refreshed.hasError) {
+            setFeedError(null);
+            setSpots(refreshed.data);
+          }
+          if (!options?.silent) {
+            showAlert({
+              title: 'Antrean Terkirim!',
+              message: `${result.uploadedCount} jejak dari antrean offline berhasil diunggah ke party.`,
+            });
+          }
+        } else if (!options?.silent) {
+          if (result.failedDueToOffline) {
+            showAlert({
+              title: 'Sinyal Belum Stabil',
+              message:
+                'Jejak masih tersimpan aman di antrean lokal. Coba ketuk lagi saat koneksi internet kembali.',
+            });
+          } else if (result.validationErrors.length > 0) {
+            showAlert({
+              title: 'Gagal Sinkronisasi Antrean',
+              message: result.validationErrors[0],
+            });
+          }
+        }
+      } finally {
+        setSyncingOfflineQueue(false);
+      }
+    },
+    [partyId, showAlert, user?.id]
+  );
+
   useFocusEffect(
     useCallback(() => {
-      if (!partyId) return;
+      if (!partyId) {
+        loadedPartyIdRef.current = null;
+        setSpots([]);
+        setPendingOfflineCount(0);
+        setEditingSpot(null);
+        setSelectedMemberId(null);
+        setShowMembers(false);
+        setBellModalVisible(false);
+        return;
+      }
       let cancelled = false;
       const isPartyChange = loadedPartyIdRef.current !== partyId;
 
       if (isPartyChange) {
+        setSpots([]);
+        setEditingSpot(null);
         setSelectedMemberId(null);
+        setShowMembers(false);
+        setBellModalVisible(false);
+        setFeedError(null);
         setLoadingSpots(true);
       }
 
@@ -373,10 +501,12 @@ export default function QuestLogScreen() {
         }
       );
 
+      void syncOfflineQueueAndRefresh({ silent: true });
+
       return () => {
         cancelled = true;
       };
-    }, [partyId, refreshParty])
+    }, [partyId, refreshParty, syncOfflineQueueAndRefresh])
   );
 
   const handleRefresh = useCallback(async () => {
@@ -384,6 +514,7 @@ export default function QuestLogScreen() {
     setRefreshing(true);
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     try {
+      await syncOfflineQueueAndRefresh({ silent: true });
       const [spotsResult, stillInParty] = await Promise.all([
         fetchSpotsForParty(partyId),
         refreshParty(),
@@ -400,7 +531,7 @@ export default function QuestLogScreen() {
     } finally {
       setRefreshing(false);
     }
-  }, [partyId, refreshParty]);
+  }, [partyId, refreshParty, syncOfflineQueueAndRefresh]);
 
   const handleShareInvite = async () => {
     if (!party) return;
@@ -423,16 +554,6 @@ export default function QuestLogScreen() {
     if (selectedMemberId === memberUserId) return;
     void Haptics.selectionAsync().catch(() => {});
     setSelectedMemberId(memberUserId);
-  };
-
-  const handleSignOut = async () => {
-    if (signingOut) return;
-    setSigningOut(true);
-    try {
-      await signOut();
-    } finally {
-      setSigningOut(false);
-    }
   };
 
   const handleToggleReaction = useCallback(
@@ -514,6 +635,22 @@ export default function QuestLogScreen() {
               })
             );
           }
+
+          if (targetSpot && targetSpot.user_id !== user.id) {
+            const reactorName = profile?.username?.trim() || 'Teman party';
+            void sendSpotReactionPushNotification({
+              partyId: targetSpot.party_id,
+              partyName: party?.name,
+              spotId: targetSpot.id,
+              spotOwnerId: targetSpot.user_id,
+              spotTitle: isSpotLocked(resolveSpotUnlockAt(targetSpot))
+                ? 'Kapsul Waktu Rahasia'
+                : targetSpot.place_name,
+              actorUserId: user.id,
+              actorName: reactorName,
+              emoji,
+            });
+          }
         }
       } catch {
         setSpots((prev) =>
@@ -542,7 +679,7 @@ export default function QuestLogScreen() {
         inFlightReactionsRef.current.delete(lockKey);
       }
     },
-    [spots, user]
+    [party, profile, spots, user]
   );
 
   const executeDeleteSpot = useCallback(
@@ -599,7 +736,9 @@ export default function QuestLogScreen() {
       );
       showAlert({
         title: 'Hapus Jejak?',
-        message: `Foto dan catatan di "${spot.place_name}" akan dihapus permanen.`,
+        message: isSpotLocked(resolveSpotUnlockAt(spot))
+          ? 'Kapsul Waktu Rahasia ini akan dihapus permanen.'
+          : `Foto dan catatan di "${spot.place_name}" akan dihapus permanen.`,
         buttons: [
           { text: 'Batal', style: 'cancel' },
           {
@@ -887,13 +1026,17 @@ export default function QuestLogScreen() {
   const handleSaveSpotEdit = useCallback(
     async (nextPlaceName: string, nextCaption: string | null) => {
       if (!editingSpot || !user || savingEdit) return;
+      const trimmedPlace = nextPlaceName.trim();
+      if (!trimmedPlace) {
+        throw new Error('Nama tempat tidak boleh kosong.');
+      }
 
       setSavingEdit(true);
       try {
         const { error } = await supabase
           .from('spots')
           .update({
-            place_name: nextPlaceName,
+            place_name: trimmedPlace,
             caption: nextCaption,
           })
           .eq('id', editingSpot.id)
@@ -911,7 +1054,7 @@ export default function QuestLogScreen() {
             item.id === editingSpot.id
               ? {
                   ...item,
-                  place_name: nextPlaceName,
+                  place_name: trimmedPlace,
                   caption: nextCaption,
                 }
               : item
@@ -990,38 +1133,35 @@ export default function QuestLogScreen() {
     [switchingPartyId, partyId, switchActiveParty]
   );
 
-  const partyNotifications = useMemo(
-    () =>
-      partyId
-        ? allPartyNotifications.filter((item) => item.partyId === partyId)
-        : [],
-    [allPartyNotifications, partyId]
-  );
-
-  const unreadNotificationsCount = useMemo(
-    () => partyNotifications.filter((item) => !item.read).length,
-    [partyNotifications]
-  );
-
   const handleOpenBellModal = useCallback(() => {
     void Haptics.selectionAsync().catch(() => {});
     setBellModalVisible(true);
   }, []);
 
   const handleMarkAllNotificationsRead = useCallback(() => {
-    if (!partyId) return;
     void Haptics.selectionAsync().catch(() => {});
-    setAllPartyNotifications((prev) =>
-      prev.map((item) =>
-        item.partyId === partyId && !item.read ? { ...item, read: true } : item
-      )
-    );
-  }, [partyId]);
+    markAllNotificationsRead();
+  }, [markAllNotificationsRead]);
+
+  const handlePressBellNotification = useCallback(
+    (item: InAppPartyNotification) => {
+      void Haptics.selectionAsync().catch(() => {});
+      markNotificationRead(item.id);
+      setBellModalVisible(false);
+      if (item.spotId) {
+        router.push({ pathname: '/spot/[id]', params: { id: item.spotId } });
+      }
+    },
+    [markNotificationRead, router]
+  );
 
   const handleAddOrJoinAnotherParty = useCallback(() => {
     void Haptics.selectionAsync().catch(() => {});
     setPartySwitcherVisible(false);
-    setTimeout(() => {
+    if (partyNavTimerRef.current) {
+      clearTimeout(partyNavTimerRef.current);
+    }
+    partyNavTimerRef.current = setTimeout(() => {
       router.push({ pathname: '/(auth)/party', params: { mode: 'add' } });
     }, 60);
   }, [router]);
@@ -1049,6 +1189,8 @@ export default function QuestLogScreen() {
       <RetroCard style={styles.headerCard}>
         <View style={styles.headerTopRow}>
           <Pressable
+            ref={handleAvatarTargetRef}
+            collapsable={false}
             onPress={handleOpenVibeModal}
             accessibilityRole="button"
             accessibilityLabel="Atur status vibe"
@@ -1085,6 +1227,21 @@ export default function QuestLogScreen() {
 
           <View style={styles.headerActionGroup}>
             <Pressable
+              onPress={() => {
+                void Haptics.selectionAsync().catch(() => {});
+                router.push('/gallery');
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Buka Galeri"
+              style={({ pressed }) => [
+                styles.bellPillButton,
+                pressed && styles.pressedFade,
+              ]}
+            >
+              <Ionicons name="images-outline" size={14} color={COLORS.ink} />
+            </Pressable>
+
+            <Pressable
               onPress={handleOpenBellModal}
               accessibilityRole="button"
               accessibilityLabel="Buka kabar party"
@@ -1104,11 +1261,19 @@ export default function QuestLogScreen() {
                 tintColor={COLORS.ink}
               />
               {unreadNotificationsCount > 0 ? (
-                <View pointerEvents="none" style={styles.bellUnreadDot} />
+                <View pointerEvents="none" style={styles.bellUnreadBadge}>
+                  <Text style={styles.bellUnreadBadgeText}>
+                    {unreadNotificationsCount > 9
+                      ? '9+'
+                      : unreadNotificationsCount}
+                  </Text>
+                </View>
               ) : null}
             </Pressable>
 
             <Pressable
+              ref={handleMembersTargetRef}
+              collapsable={false}
               onPress={handleToggleMembers}
               accessibilityRole="button"
               accessibilityLabel="Lihat anggota party"
@@ -1134,27 +1299,6 @@ export default function QuestLogScreen() {
                 }}
                 size={13}
                 tintColor={COLORS.ink}
-              />
-            </Pressable>
-
-            <Pressable
-              onPress={handleSignOut}
-              disabled={signingOut}
-              accessibilityRole="button"
-              accessibilityLabel="Keluar akun"
-              style={({ pressed }) => [
-                styles.logoutPillButton,
-                pressed && styles.pressedFade,
-              ]}
-            >
-              <SymbolView
-                name={{
-                  ios: 'rectangle.portrait.and.arrow.right',
-                  android: 'logout',
-                  web: 'logout',
-                }}
-                size={14}
-                tintColor={COLORS.danger}
               />
             </Pressable>
           </View>
@@ -1267,9 +1411,7 @@ export default function QuestLogScreen() {
                         <Pressable
                           onPress={() => handleRequestKickMember(member)}
                           disabled={
-                            Boolean(kickingUserId) ||
-                            partyActionLoading ||
-                            signingOut
+                            Boolean(kickingUserId) || partyActionLoading
                           }
                           hitSlop={6}
                           accessibilityRole="button"
@@ -1308,11 +1450,7 @@ export default function QuestLogScreen() {
                       void Haptics.selectionAsync().catch(() => {});
                       setCleanupModalVisible(true);
                     }}
-                    disabled={
-                      partyActionLoading ||
-                      Boolean(kickingUserId) ||
-                      signingOut
-                    }
+                    disabled={partyActionLoading || Boolean(kickingUserId)}
                     size="sm"
                     variant="gold"
                   />
@@ -1322,7 +1460,7 @@ export default function QuestLogScreen() {
                     }
                     onPress={handleRequestDisbandParty}
                     loading={partyActionLoading}
-                    disabled={Boolean(kickingUserId) || signingOut}
+                    disabled={Boolean(kickingUserId)}
                     size="sm"
                     variant="primary"
                   />
@@ -1332,24 +1470,56 @@ export default function QuestLogScreen() {
                   title={partyActionLoading ? 'KELUAR...' : 'KELUAR PARTY'}
                   onPress={handleRequestLeaveParty}
                   loading={partyActionLoading}
-                  disabled={Boolean(kickingUserId) || signingOut}
+                  disabled={Boolean(kickingUserId)}
                   size="sm"
                   variant="gold"
                 />
               )}
-
-              <RetroButton
-                title={signingOut ? 'KELUAR...' : 'KELUAR AKUN'}
-                onPress={handleSignOut}
-                loading={signingOut}
-                disabled={partyActionLoading || Boolean(kickingUserId)}
-                size="sm"
-                variant="surface"
-              />
             </View>
           </View>
         ) : null}
       </RetroCard>
+
+      {pendingOfflineCount > 0 ? (
+        <Pressable
+          onPress={() => {
+            void Haptics.selectionAsync().catch(() => {});
+            void syncOfflineQueueAndRefresh({ silent: false });
+          }}
+          disabled={syncingOfflineQueue}
+          accessibilityRole="button"
+          accessibilityLabel="Kirim antrean jejak offline sekarang"
+          style={({ pressed }) => [
+            styles.offlineQueueWrapper,
+            pressed && !syncingOfflineQueue && styles.pressedFade,
+          ]}
+        >
+          <View pointerEvents="none" style={styles.offlineQueueShadow} />
+          <View style={styles.offlineQueueCard}>
+            <View style={styles.offlineQueueIconBox}>
+              {syncingOfflineQueue ? (
+                <ActivityIndicator size="small" color="#2C2520" />
+              ) : (
+                <Ionicons
+                  name="cloud-upload-outline"
+                  size={16}
+                  color="#2C2520"
+                />
+              )}
+            </View>
+            <View style={styles.offlineQueueTextGroup}>
+              <Text style={styles.offlineQueueText}>
+                {syncingOfflineQueue
+                  ? `⏳ Mengunggah ${pendingOfflineCount} Jejak dari antrean offline...`
+                  : `⏳ ${pendingOfflineCount} Jejak menunggu sinyal • Ketuk untuk kirim sekarang`}
+              </Text>
+            </View>
+            {!syncingOfflineQueue ? (
+              <Ionicons name="refresh" size={16} color="#2C2520" />
+            ) : null}
+          </View>
+        </Pressable>
+      ) : null}
 
       <ScrollView
         horizontal
@@ -1357,6 +1527,8 @@ export default function QuestLogScreen() {
         contentContainerStyle={styles.filterRow}
       >
         <Pressable
+          ref={handleFilterAllTargetRef}
+          collapsable={false}
           onPress={() => handleSelectFilter(null)}
           style={[
             styles.filterChip,
@@ -1449,16 +1621,30 @@ export default function QuestLogScreen() {
     </RetroCard>
   );
 
+  const listExtraData = useMemo(
+    () => ({
+      nowMs,
+      partyName: party?.name,
+      customCategories: party?.custom_categories,
+      equippedStamp: profile?.equipped_stamp,
+    }),
+    [nowMs, party?.name, party?.custom_categories, profile?.equipped_stamp]
+  );
+
   return (
     <SafeAreaView edges={['top', 'left', 'right']} style={styles.safeArea}>
       <FlatList
+        ref={flatListRef}
         data={filteredSpots}
-        extraData={nowMs}
+        extraData={listExtraData}
         keyExtractor={(item) => item.id}
         renderItem={({ item }) => (
           <SpotPostCard
             spot={item}
             currentUserId={user?.id ?? ''}
+            currentUserEquippedStamp={profile?.equipped_stamp}
+            partyName={party?.name}
+            customCategories={party?.custom_categories}
             nowMs={nowMs}
             onToggleReaction={(spotId, emoji) =>
               void handleToggleReaction(spotId, emoji)
@@ -1485,7 +1671,14 @@ export default function QuestLogScreen() {
       />
 
       <SpotEditModal
-        spot={editingSpot}
+        spot={
+          editingSpot
+            ? {
+                ...editingSpot,
+                caption: getCleanSpotCaption(editingSpot.caption) || null,
+              }
+            : null
+        }
         saving={savingEdit}
         onClose={handleCloseEditModal}
         onSubmit={handleSaveSpotEdit}
@@ -1641,7 +1834,9 @@ export default function QuestLogScreen() {
               <View style={styles.switcherList}>
                 {userParties.map((item) => {
                   const isCurrent = item.id === partyId;
-                  const isOwnParty = item.created_by === user?.id;
+                  const isOwnParty = Boolean(
+                    user?.id && item.created_by === user.id
+                  );
                   const isSwitchingThis = switchingPartyId === item.id;
 
                   return (
@@ -1771,15 +1966,23 @@ export default function QuestLogScreen() {
                   showsVerticalScrollIndicator={false}
                 >
                   {partyNotifications.map((item) => (
-                    <View
+                    <Pressable
                       key={item.id}
-                      style={[
+                      onPress={() => handlePressBellNotification(item)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Buka spot dari notifikasi: ${item.message}`}
+                      style={({ pressed }) => [
                         styles.bellItemRow,
                         !item.read && styles.bellItemRowUnread,
+                        pressed && styles.pressedFade,
                       ]}
                     >
                       <Text style={styles.bellItemIcon}>
-                        {item.type === 'spot' ? '📸' : '💬'}
+                        {item.type === 'reaction'
+                          ? item.emoji || '✨'
+                          : item.type === 'spot'
+                            ? '📸'
+                            : '💬'}
                       </Text>
                       <View style={styles.bellItemMeta}>
                         <Text style={styles.bellItemMessage}>
@@ -1792,7 +1995,7 @@ export default function QuestLogScreen() {
                       {!item.read ? (
                         <View style={styles.bellItemUnreadDot} />
                       ) : null}
-                    </View>
+                    </Pressable>
                   ))}
                 </ScrollView>
               )}
@@ -1839,6 +2042,51 @@ const styles = StyleSheet.create({
   listHeader: {
     gap: 12,
     marginBottom: 14,
+  },
+  offlineQueueWrapper: {
+    position: 'relative',
+    paddingRight: 3,
+    paddingBottom: 3,
+  },
+  offlineQueueShadow: {
+    position: 'absolute',
+    top: 3,
+    left: 3,
+    right: 0,
+    bottom: 0,
+    backgroundColor: '#2C2520',
+    borderRadius: 12,
+  },
+  offlineQueueCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: '#FBF0D1',
+    borderWidth: 2,
+    borderColor: '#2C2520',
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  offlineQueueIconBox: {
+    width: 30,
+    height: 30,
+    borderRadius: 8,
+    backgroundColor: '#E8B84B',
+    borderWidth: 1.5,
+    borderColor: '#2C2520',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  offlineQueueTextGroup: {
+    flex: 1,
+    minWidth: 0,
+  },
+  offlineQueueText: {
+    fontFamily: FONTS.monoBold,
+    fontSize: 11.5,
+    lineHeight: 16,
+    color: '#2C2520',
   },
   headerCard: {
     width: '100%',
@@ -1899,7 +2147,7 @@ const styles = StyleSheet.create({
   headerActionGroup: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 5,
+    gap: 8,
   },
   bellPillButton: {
     position: 'relative',
@@ -1912,16 +2160,26 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  bellUnreadDot: {
+  bellUnreadBadge: {
     position: 'absolute',
-    top: -3,
-    right: -3,
-    width: 10,
-    height: 10,
-    borderRadius: 5,
+    top: -5,
+    right: -4,
+    minWidth: 17,
+    height: 17,
+    borderRadius: 9,
+    paddingHorizontal: 4,
     backgroundColor: COLORS.danger,
     borderWidth: 1.5,
-    borderColor: COLORS.surface,
+    borderColor: '#2C2520',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  bellUnreadBadgeText: {
+    fontFamily: FONTS.monoBold,
+    fontSize: 9,
+    lineHeight: 11,
+    color: '#FFFFFF',
+    textAlign: 'center',
   },
   headerPillButton: {
     flexDirection: 'row',
@@ -1941,16 +2199,6 @@ const styles = StyleSheet.create({
     fontFamily: FONTS.monoBold,
     fontSize: 11,
     color: COLORS.ink,
-  },
-  logoutPillButton: {
-    backgroundColor: '#FBE8EA',
-    borderWidth: 2,
-    borderColor: COLORS.ink,
-    borderRadius: 10,
-    paddingHorizontal: 7,
-    paddingVertical: 6,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   pressedFade: {
     opacity: 0.75,
@@ -2057,6 +2305,7 @@ const styles = StyleSheet.create({
     color: COLORS.inkMuted,
   },
   leaderTag: {
+    flexShrink: 0,
     backgroundColor: COLORS.gold,
     borderWidth: 1,
     borderColor: COLORS.ink,
@@ -2382,6 +2631,7 @@ const styles = StyleSheet.create({
   switcherNameRow: {
     flexDirection: 'row',
     alignItems: 'center',
+    minWidth: 0,
     gap: 6,
   },
   switcherPartyName: {
@@ -2397,6 +2647,7 @@ const styles = StyleSheet.create({
     color: COLORS.inkMuted,
   },
   switcherActiveTag: {
+    flexShrink: 0,
     backgroundColor: '#E9B84A',
     borderWidth: 1.5,
     borderColor: COLORS.ink,

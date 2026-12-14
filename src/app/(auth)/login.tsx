@@ -1,3 +1,4 @@
+import * as Haptics from 'expo-haptics';
 import { useState } from 'react';
 import {
   KeyboardAvoidingView,
@@ -10,11 +11,12 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import Svg, { Circle, G, Line, Path } from 'react-native-svg';
 
+import { type AvatarGender, RETRO_AVATARS } from '@/components/RetroAvatar';
 import { RetroButton } from '@/components/RetroButton';
 import { RetroCard } from '@/components/RetroCard';
 import { COLORS, FONTS } from '@/constants/theme';
-import { AVATAR_COLORS } from '@/context/AuthContext';
 import { supabase } from '@/lib/supabase';
 
 type AuthMode = 'login' | 'register';
@@ -47,9 +49,48 @@ function mapAuthError(message: string): string {
   return 'Gagal memproses akun. Silakan coba lagi sebentar ya.';
 }
 
+function GenderSymbolIcon({
+  gender,
+  color,
+}: {
+  gender: AvatarGender;
+  color: string;
+}) {
+  return (
+    <Svg width={28} height={28} viewBox="0 0 28 28">
+      {gender === 'boy' ? (
+        <G
+          fill="none"
+          stroke={color}
+          strokeWidth={3.1}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <Circle cx={11.5} cy={16.5} r={6} />
+          <Line x1={15.8} y1={12.2} x2={22} y2={6} />
+          <Path d="M 16.5 6 L 22 6 L 22 11.5" />
+        </G>
+      ) : (
+        <G
+          fill="none"
+          stroke={color}
+          strokeWidth={3.1}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <Circle cx={14} cy={10.5} r={6} />
+          <Line x1={14} y1={16.5} x2={14} y2={24} />
+          <Line x1={9.5} y1={20.5} x2={18.5} y2={20.5} />
+        </G>
+      )}
+    </Svg>
+  );
+}
+
 export default function LoginScreen() {
   const [mode, setMode] = useState<AuthMode>('login');
   const [username, setUsername] = useState('');
+  const [selectedGender, setSelectedGender] = useState<AvatarGender>('boy');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -102,8 +143,9 @@ export default function LoginScreen() {
         return;
       }
 
-      const pickedColor =
-        AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)];
+      const selectedMeta =
+        RETRO_AVATARS.find((item) => item.gender === selectedGender) ??
+        RETRO_AVATARS[0];
 
       const { data, error: signUpError } = await supabase.auth.signUp({
         email: trimmedEmail,
@@ -111,7 +153,8 @@ export default function LoginScreen() {
         options: {
           data: {
             username: trimmedUsername,
-            avatar_color: pickedColor,
+            avatar_url: selectedMeta.id,
+            avatar_color: selectedMeta.accentColor,
           },
         },
       });
@@ -126,7 +169,9 @@ export default function LoginScreen() {
           {
             id: data.user.id,
             username: trimmedUsername,
-            avatar_color: pickedColor,
+            avatar_url: selectedMeta.id,
+            avatar_color: selectedMeta.accentColor,
+            has_seen_tutorial: false,
           },
           { onConflict: 'id' }
         );
@@ -149,11 +194,13 @@ export default function LoginScreen() {
     <SafeAreaView style={styles.safeArea}>
       <KeyboardAvoidingView
         style={styles.keyboardView}
-        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        behavior="padding"
+        keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : 12}
       >
         <ScrollView
           contentContainerStyle={styles.scrollContent}
           keyboardShouldPersistTaps="handled"
+          automaticallyAdjustKeyboardInsets
           showsVerticalScrollIndicator={false}
         >
           <View style={styles.headerBlock}>
@@ -202,20 +249,61 @@ export default function LoginScreen() {
 
             <View style={styles.form}>
               {mode === 'register' ? (
-                <View style={styles.fieldGroup}>
-                  <Text style={styles.label}>NAMA PANGGILAN</Text>
-                  <TextInput
-                    value={username}
-                    onChangeText={setUsername}
-                    placeholder="Misal: Raka"
-                    placeholderTextColor={COLORS.inkMuted}
-                    autoCapitalize="words"
-                    autoCorrect={false}
-                    maxLength={24}
-                    editable={!submitting}
-                    style={styles.input}
-                  />
-                </View>
+                <>
+                  <View style={styles.fieldGroup}>
+                    <Text style={styles.label}>NAMA PANGGILAN</Text>
+                    <TextInput
+                      value={username}
+                      onChangeText={setUsername}
+                      placeholder="Misal: Raka"
+                      placeholderTextColor={COLORS.inkMuted}
+                      autoCapitalize="words"
+                      autoCorrect={false}
+                      maxLength={24}
+                      editable={!submitting}
+                      style={styles.input}
+                    />
+                  </View>
+
+                  <View style={styles.genderFieldGroup}>
+                    <Text style={styles.label}>GENDER</Text>
+                    <View style={styles.genderRow}>
+                      {(
+                        [
+                          { id: 'boy', a11y: 'Laki-laki' },
+                          { id: 'girl', a11y: 'Perempuan' },
+                        ] as const
+                      ).map((option) => {
+                        const selected = selectedGender === option.id;
+                        return (
+                          <Pressable
+                            key={option.id}
+                            onPress={() => {
+                              if (selectedGender !== option.id) {
+                                void Haptics.selectionAsync().catch(() => {});
+                                setSelectedGender(option.id);
+                              }
+                            }}
+                            disabled={submitting}
+                            accessibilityRole="button"
+                            accessibilityState={{ selected }}
+                            accessibilityLabel={option.a11y}
+                            style={({ pressed }) => [
+                              styles.genderCard,
+                              selected && styles.genderCardActive,
+                              pressed && !submitting && styles.pressedFade,
+                            ]}
+                          >
+                            <GenderSymbolIcon
+                              gender={option.id}
+                              color={selected ? '#2C2520' : COLORS.inkMuted}
+                            />
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+                </>
               ) : null}
 
               <View style={styles.fieldGroup}>
@@ -356,6 +444,32 @@ const styles = StyleSheet.create({
   },
   fieldGroup: {
     gap: 6,
+  },
+  genderFieldGroup: {
+    flexDirection: 'column',
+    alignItems: 'flex-start',
+  },
+  genderRow: {
+    marginTop: 8,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  genderCard: {
+    width: 56,
+    height: 48,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#FAF6EE',
+    borderWidth: 2,
+    borderColor: '#2C2520',
+    borderRadius: 12,
+  },
+  genderCardActive: {
+    backgroundColor: '#E8B84B',
+  },
+  pressedFade: {
+    opacity: 0.78,
   },
   label: {
     fontFamily: FONTS.pixelBold,

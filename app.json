@@ -13,26 +13,27 @@
     "icon": "./assets/images/icon.png",
     "scheme": "jejakapp",
     "userInterfaceStyle": "automatic",
-    "backgroundColor": "#F4EFE6",
+    "backgroundColor": "#FAF6EE",
     "ios": {
       "icon": "./assets/expo.icon"
     },
     "android": {
       "package": "com.jejak.retroapp",
-      "backgroundColor": "#F4EFE6",
+      "googleServicesFile": "./google-services.json",
+      "backgroundColor": "#FAF6EE",
       "adaptiveIcon": {
-        "backgroundColor": "#F4EFE6",
-        "foregroundImage": "./assets/images/android-icon-foreground.png",
+        "backgroundColor": "#FAF6EE",
+        "foregroundImage": "./assets/images/adaptive-icon.png",
         "backgroundImage": "./assets/images/android-icon-background.png",
         "monochromeImage": "./assets/images/android-icon-monochrome.png"
       },
       "permissions": [
-        "CAMERA",
-        "ACCESS_FINE_LOCATION",
-        "ACCESS_COARSE_LOCATION",
         "android.permission.CAMERA",
         "android.permission.ACCESS_COARSE_LOCATION",
-        "android.permission.ACCESS_FINE_LOCATION"
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.READ_MEDIA_IMAGES",
+        "android.permission.WRITE_EXTERNAL_STORAGE",
+        "android.permission.POST_NOTIFICATIONS"
       ],
       "predictiveBackGestureEnabled": false
     },
@@ -45,9 +46,9 @@
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#F4EFE6",
+          "backgroundColor": "#FAF6EE",
           "image": "./assets/images/splash-icon.png",
-          "imageWidth": 76
+          "imageWidth": 150
         }
       ],
       "expo-secure-store",
@@ -70,7 +71,9 @@
         {
           "photosPermission": "Jejak memerlukan izin galeri untuk menyimpan foto kenangan Polaroid.",
           "savePhotosPermission": "Jejak memerlukan izin untuk menyimpan kartu Polaroid ke galeri HP-mu.",
-          "granularPermissions": ["photo"]
+          "granularPermissions": [
+            "photo"
+          ]
         }
       ],
       [
@@ -78,7 +81,10 @@
         {
           "color": "#E06D53"
         }
-      ]
+      ],
+      "expo-sharing",
+      "expo-audio",
+      "expo-asset"
     ],
     "experiments": {
       "typedRoutes": true,

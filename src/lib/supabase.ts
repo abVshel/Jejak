@@ -54,6 +54,38 @@ export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
   },
 });
 
+let realtimeChannelCounter = 0;
+
+/**
+ * Creates a fresh Realtime channel with a unique topic per effect cycle so rapid
+ * remounts or asynchronous cleanups never reuse an already-subscribed channel.
+ */
+export function createUniqueRealtimeChannel(baseTopic: string) {
+  realtimeChannelCounter += 1;
+  return supabase.channel(
+    `${baseTopic}-${Date.now()}-${realtimeChannelCounter}`
+  );
+}
+
+/**
+ * Unsubscribes and removes a Realtime channel on cleanup, falling back to a direct
+ * teardown if unsubscribe resolves outside an 'ok' status.
+ */
+export function releaseRealtimeChannel(
+  channel: ReturnType<typeof supabase.channel>
+): void {
+  void supabase
+    .removeChannel(channel)
+    .then((status) => {
+      if (status !== 'ok') {
+        channel.teardown();
+      }
+    })
+    .catch(() => {
+      channel.teardown();
+    });
+}
+
 if (Platform.OS !== 'web') {
   AppState.addEventListener('change', (state) => {
     if (state === 'active') {

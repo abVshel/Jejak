@@ -1,9 +1,7 @@
+import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
-import { Asset, requestPermissionsAsync } from 'expo-media-library';
-import { SymbolView } from 'expo-symbols';
 import {
   type ComponentRef,
-  type RefObject,
   useEffect,
   useMemo,
   useRef,
@@ -13,7 +11,6 @@ import {
   ActivityIndicator,
   Animated,
   KeyboardAvoidingView,
-  Linking,
   Modal,
   Platform,
   Pressable,
@@ -23,18 +20,33 @@ import {
   useAnimatedValue,
   View,
 } from 'react-native';
-import ViewShot, {
-  releaseCapture,
-  type ViewShotRef,
-} from 'react-native-view-shot';
 
+import { EquippedStampBadge } from '@/components/EquippedStampBadge';
 import { FilteredSpotImage } from '@/components/FilteredSpotImage';
+import { PolaroidExportModal } from '@/components/PolaroidExportModal';
 import { RetroAvatar } from '@/components/RetroAvatar';
 import { RetroCard } from '@/components/RetroCard';
-import { getSpotCategoryMeta } from '@/constants/spotCategories';
+import { TimeCapsuleSealedCard } from '@/components/TimeCapsuleSealedCard';
+import {
+  resolveSpotCategoryMeta,
+  type PartyCustomCategory,
+} from '@/constants/spotCategories';
 import { COLORS, FONTS } from '@/constants/theme';
-import { type AlertContextValue, useAlert } from '@/context/AlertContext';
+import {
+  filterValidThreadedComments,
+  getCleanCommentContent,
+  resolveCommentParentId,
+} from '@/lib/commentThreading';
+import { extractFirstEmoji } from '@/lib/emoji';
+import { type SpotTagRecord } from '@/lib/galleryShelf';
 import { formatRelativeTime } from '@/lib/time';
+import {
+  getCleanSpotCaption,
+  isSpotLocked,
+  resolveSpotUnlockAt,
+} from '@/lib/timeCapsule';
+
+export { saveViewShotToGallery } from '@/lib/polaroidSave';
 
 export const REACTION_EMOJIS = ['🪙', '🔥', '🤤'] as const;
 export type ReactionEmoji = (typeof REACTION_EMOJIS)[number];
@@ -70,12 +82,14 @@ export interface SpotProfile {
   username: string | null;
   avatar_color?: string | null;
   avatar_url?: string | null;
+  equipped_stamp?: string | null;
 }
 
 export interface SpotComment {
   id: string;
   spot_id: string;
   user_id: string;
+  parent_id?: string | null;
   content: string;
   created_at: string;
   profiles: SpotProfile | SpotProfile[] | null;
@@ -92,10 +106,12 @@ export interface SpotItem {
   latitude: number | null;
   longitude: number | null;
   area_name: string | null;
+  unlock_at?: string | null;
   created_at: string;
   profiles: SpotProfile | SpotProfile[] | null;
   spot_reactions: SpotReaction[] | null;
   spot_comments?: SpotComment[] | null;
+  tags?: SpotTagRecord[] | null;
 }
 
 export interface GroupedReaction {
@@ -107,6 +123,9 @@ export interface GroupedReaction {
 export interface SpotPostCardProps {
   spot: SpotItem;
   currentUserId: string;
+  currentUserEquippedStamp?: string | null;
+  partyName?: string | null;
+  customCategories?: readonly PartyCustomCategory[] | null;
   nowMs?: number;
   onToggleReaction: (spotId: string, emoji: string) => void;
   onOpenThread: (spot: SpotItem) => void;
@@ -123,23 +142,6 @@ const REACTION_ACTIVE_BG: Record<string, string> = {
   '☕': '#EFE0C9',
   '✨': '#FAF0C8',
 };
-
-function extractFirstEmoji(input: string): string | null {
-  const trimmed = input.trim();
-  if (!trimmed) return null;
-
-  try {
-    const emojiRegex =
-      /(?:[\u{1F1E6}-\u{1F1FF}]{2}|\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic}|[\u{1F3FB}-\u{1F3FF}])*)/u;
-    const match = trimmed.match(emojiRegex);
-    return match ? match[0] : null;
-  } catch {
-    const fallbackRegex =
-      /(?:[\uD83C-\uDBFF][\uDC00-\uDFFF][\uFE0F\u200D\uD83C-\uDBFF\uDC00-\uDFFF]*|[\u2600-\u27BF]\uFE0F?)/;
-    const match = trimmed.match(fallbackRegex);
-    return match ? match[0] : null;
-  }
-}
 
 export function resolveSpotProfile(
   profiles: SpotProfile | SpotProfile[] | null
@@ -178,94 +180,6 @@ export function groupAndSortReactions(
       hasReacted: meta.hasReacted,
     }))
     .sort((a, b) => b.count - a.count);
-}
-
-/**
- * Captures the Polaroid ViewShot frame and saves it into the device gallery.
- */
-export async function saveViewShotToGallery(
-  shotRef: RefObject<ViewShotRef | null>,
-  placeName: string,
-  showAlert: AlertContextValue['showAlert']
-): Promise<void> {
-  if (Platform.OS === 'web') {
-    showAlert({
-      title: 'Khusus Aplikasi HP',
-      message:
-        'Simpan kartu Polaroid ke galeri tersedia di aplikasi Android dan iOS.',
-    });
-    return;
-  }
-
-  let capturedUri: string | null = null;
-  try {
-    const { status, canAskAgain } = await requestPermissionsAsync(true, [
-      'photo',
-    ]);
-
-    if (status !== 'granted') {
-      void Haptics.notificationAsync(
-        Haptics.NotificationFeedbackType.Warning
-      ).catch(() => {});
-
-      if (!canAskAgain) {
-        showAlert({
-          title: 'Izin Galeri Dimatikan',
-          message:
-            'Nyalakan izin foto/galeri di pengaturan HP supaya kartu Polaroid bisa disimpan.',
-          buttons: [
-            { text: 'Nanti', style: 'cancel' },
-            {
-              text: 'Buka Pengaturan',
-              onPress: () => {
-                void Linking.openSettings();
-              },
-            },
-          ],
-        });
-      } else {
-        showAlert({
-          title: 'Izin Galeri Dibutuhkan',
-          message:
-            'Izinkan akses galeri agar kartu Polaroid ini bisa disimpan ke HP-mu.',
-        });
-      }
-      return;
-    }
-
-    const shotNode = shotRef.current;
-    if (!shotNode) {
-      throw new Error('Polaroid frame belum siap.');
-    }
-
-    capturedUri = await shotNode.capture();
-    await Asset.create(capturedUri);
-
-    void Haptics.notificationAsync(
-      Haptics.NotificationFeedbackType.Success
-    ).catch(() => {});
-    showAlert({
-      title: 'Tersimpan di Galeri!',
-      message: `Kartu Polaroid "${placeName}" berhasil disimpan ke galeri HP-mu.`,
-    });
-  } catch {
-    void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(
-      () => {}
-    );
-    showAlert({
-      title: 'Gagal Menyimpan',
-      message:
-        'Kartu Polaroid belum berhasil disimpan ke galeri. Coba lagi ya.',
-    });
-  } finally {
-    if (capturedUri) {
-      try {
-        releaseCapture(capturedUri);
-      } catch {
-        // Abaikan kegagalan pembersihan berkas sementara.
-      }
-    }
-  }
 }
 
 export function formatPolaroidDate(isoDate: string): string {
@@ -607,6 +521,7 @@ export interface SpotActionsModalProps {
   visible: boolean;
   placeName: string;
   isOwner: boolean;
+  isLockedCapsule?: boolean;
   busy?: boolean;
   onClose: () => void;
   onSaveToGallery: () => void;
@@ -621,6 +536,7 @@ export function SpotActionsModal({
   visible,
   placeName,
   isOwner,
+  isLockedCapsule = false,
   busy = false,
   onClose,
   onSaveToGallery,
@@ -683,45 +599,61 @@ export function SpotActionsModal({
             </View>
 
             <View style={styles.actionsList}>
-              <Pressable
-                onPress={() => {
-                  void Haptics.selectionAsync().catch(() => {});
-                  onClose();
-                  setTimeout(onSaveToGallery, 90);
-                }}
-                disabled={busy}
-                accessibilityRole="button"
-                accessibilityLabel="Simpan ke Galeri"
-                style={({ pressed }) => [
-                  styles.actionOptionRow,
-                  pressed && !busy && styles.buttonPressed,
-                  busy && styles.buttonDisabled,
-                ]}
-              >
-                <Text style={styles.actionOptionIcon}>↓</Text>
-                <Text style={styles.actionOptionText}>Simpan ke Galeri</Text>
-              </Pressable>
+              {!isLockedCapsule ? (
+                <Pressable
+                  onPress={() => {
+                    void Haptics.selectionAsync().catch(() => {});
+                    onClose();
+                    setTimeout(onSaveToGallery, 250);
+                  }}
+                  disabled={busy}
+                  accessibilityRole="button"
+                  accessibilityLabel="Simpan ke Galeri"
+                  style={({ pressed }) => [
+                    styles.actionOptionRow,
+                    pressed && !busy && styles.buttonPressed,
+                    busy && styles.buttonDisabled,
+                  ]}
+                >
+                  <View style={styles.actionOptionIconBox}>
+                    <Ionicons
+                      name="download-outline"
+                      size={18}
+                      color={COLORS.ink}
+                    />
+                  </View>
+                  <Text style={styles.actionOptionText}>Simpan ke Galeri</Text>
+                </Pressable>
+              ) : null}
 
               {isOwner ? (
                 <>
-                  <Pressable
-                    onPress={() => {
-                      void Haptics.selectionAsync().catch(() => {});
-                      onClose();
-                      setTimeout(onEdit, 90);
-                    }}
-                    disabled={busy}
-                    accessibilityRole="button"
-                    accessibilityLabel="Edit Jejak"
-                    style={({ pressed }) => [
-                      styles.actionOptionRow,
-                      pressed && !busy && styles.buttonPressed,
-                      busy && styles.buttonDisabled,
-                    ]}
-                  >
-                    <Text style={styles.actionOptionIcon}>✎</Text>
-                    <Text style={styles.actionOptionText}>Edit Jejak</Text>
-                  </Pressable>
+                  {!isLockedCapsule ? (
+                    <Pressable
+                      onPress={() => {
+                        void Haptics.selectionAsync().catch(() => {});
+                        onClose();
+                        setTimeout(onEdit, 90);
+                      }}
+                      disabled={busy}
+                      accessibilityRole="button"
+                      accessibilityLabel="Edit Jejak"
+                      style={({ pressed }) => [
+                        styles.actionOptionRow,
+                        pressed && !busy && styles.buttonPressed,
+                        busy && styles.buttonDisabled,
+                      ]}
+                    >
+                      <View style={styles.actionOptionIconBox}>
+                        <Ionicons
+                          name="create-outline"
+                          size={18}
+                          color={COLORS.ink}
+                        />
+                      </View>
+                      <Text style={styles.actionOptionText}>Edit Jejak</Text>
+                    </Pressable>
+                  ) : null}
 
                   <Pressable
                     onPress={() => {
@@ -739,11 +671,13 @@ export function SpotActionsModal({
                       busy && styles.buttonDisabled,
                     ]}
                   >
-                    <SymbolView
-                      name={{ ios: 'trash', android: 'delete', web: 'delete' }}
-                      size={15}
-                      tintColor={COLORS.danger}
-                    />
+                    <View style={styles.actionOptionIconBox}>
+                      <Ionicons
+                        name="trash-outline"
+                        size={18}
+                        color={COLORS.danger}
+                      />
+                    </View>
                     <Text style={styles.actionOptionDangerText}>
                       Hapus Jejak
                     </Text>
@@ -765,6 +699,9 @@ export function SpotActionsModal({
 export function SpotPostCard({
   spot,
   currentUserId,
+  currentUserEquippedStamp,
+  partyName,
+  customCategories,
   nowMs,
   onToggleReaction,
   onOpenThread,
@@ -772,11 +709,8 @@ export function SpotPostCard({
   onDelete,
   deleting = false,
 }: SpotPostCardProps) {
-  const { showAlert } = useAlert();
-  const polaroidShotRef = useRef<ViewShotRef | null>(null);
-
-  const [savingPolaroid, setSavingPolaroid] = useState(false);
   const [actionsMenuVisible, setActionsMenuVisible] = useState(false);
+  const [exportModalVisible, setExportModalVisible] = useState(false);
   const [emojiPickerVisible, setEmojiPickerVisible] = useState(false);
   const [allReactionsVisible, setAllReactionsVisible] = useState(false);
 
@@ -784,15 +718,71 @@ export function SpotPostCard({
   const authorName = author?.username?.trim() || 'Penjelajah';
   const avatarColor = author?.avatar_color || COLORS.primary;
   const isOwner = spot.user_id === currentUserId;
+  const resolvedAuthorStamp =
+    author?.equipped_stamp ?? (isOwner ? currentUserEquippedStamp : null);
+  const taggedNames = useMemo(() => {
+    const raw = spot.tags ?? [];
+    const seen = new Set<string>();
+    const names: string[] = [];
+    for (const tag of raw) {
+      const name = tag.taggedUsername?.trim();
+      if (name && !seen.has(name)) {
+        seen.add(name);
+        names.push(name);
+      }
+    }
+    return names;
+  }, [spot.tags]);
   const reactions = useMemo(
     () => spot.spot_reactions ?? [],
     [spot.spot_reactions]
   );
-  const commentsCount = spot.spot_comments?.length ?? 0;
+  const validComments = useMemo(
+    () => filterValidThreadedComments(spot.spot_comments ?? []),
+    [spot.spot_comments]
+  );
+  const commentsCount = validComments.length;
   const relativeTime = formatRelativeTime(spot.created_at, nowMs);
   const polaroidDate = formatPolaroidDate(spot.created_at);
-  const trimmedCaption = spot.caption?.trim() ?? '';
-  const categoryMeta = getSpotCategoryMeta(spot.category);
+  const resolvedUnlockAt = resolveSpotUnlockAt(spot);
+  const isCapsuleLocked = isSpotLocked(resolvedUnlockAt, nowMs);
+  const cleanCaption = getCleanSpotCaption(spot.caption);
+  const categoryMeta = resolveSpotCategoryMeta(spot.category, customCategories);
+
+  const latestCommentPreview = useMemo(() => {
+    if (isCapsuleLocked || validComments.length === 0) return null;
+
+    const sorted = [...validComments].sort(
+      (a, b) =>
+        new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+    );
+    const latest = sorted[sorted.length - 1];
+    if (!latest) return null;
+
+    const cleanText = getCleanCommentContent(latest.content);
+    if (!cleanText) return null;
+
+    const authorName =
+      resolveSpotProfile(latest.profiles)?.username?.trim() || 'Penjelajah';
+    const parentId = resolveCommentParentId(latest);
+    let replyTargetName: string | null = null;
+    let isReply = false;
+
+    if (parentId) {
+      isReply = true;
+      const parentComment = sorted.find((c) => c.id === parentId);
+      replyTargetName =
+        resolveSpotProfile(parentComment?.profiles ?? null)?.username?.trim() ||
+        null;
+    }
+
+    return {
+      authorName,
+      cleanText,
+      isReply,
+      replyTargetName,
+    };
+  }, [isCapsuleLocked, validComments]);
 
   const sortedReactionGroups = useMemo(
     () => groupAndSortReactions(reactions, currentUserId),
@@ -807,20 +797,6 @@ export function SpotPostCard({
     0,
     sortedReactionGroups.length - MAX_FEED_REACTIONS
   );
-
-  const handleSaveToGallery = async () => {
-    if (savingPolaroid) return;
-    setSavingPolaroid(true);
-    try {
-      await saveViewShotToGallery(
-        polaroidShotRef,
-        spot.place_name,
-        showAlert
-      );
-    } finally {
-      setSavingPolaroid(false);
-    }
-  };
 
   const handleSelectPickerEmoji = (
     emoji: string,
@@ -845,7 +821,8 @@ export function SpotPostCard({
   };
 
   return (
-    <RetroCard style={styles.card}>
+    <>
+      <RetroCard style={styles.card}>
       <View style={styles.cardHeader}>
         <View style={styles.authorGroup}>
           <RetroAvatar
@@ -857,33 +834,38 @@ export function SpotPostCard({
           />
 
           <View style={styles.authorMeta}>
-            <Text style={styles.authorName} numberOfLines={1}>
-              {authorName}
-            </Text>
+            <View style={styles.authorNameRow}>
+              <Text style={styles.authorName} numberOfLines={1}>
+                {authorName}
+              </Text>
+              <EquippedStampBadge stampId={resolvedAuthorStamp} size="sm" />
+            </View>
             <Text style={styles.timeText}>{relativeTime}</Text>
           </View>
         </View>
 
-        <Pressable
-          onPress={() => {
-            void Haptics.selectionAsync().catch(() => {});
-            setActionsMenuVisible(true);
-          }}
-          disabled={savingPolaroid || deleting}
-          accessibilityRole="button"
-          accessibilityLabel="Menu aksi postingan"
-          style={({ pressed }) => [
-            styles.moreButton,
-            pressed && styles.buttonPressed,
-            (savingPolaroid || deleting) && styles.buttonDisabled,
-          ]}
-        >
-          {savingPolaroid || deleting ? (
-            <ActivityIndicator size="small" color={COLORS.ink} />
-          ) : (
-            <Text style={styles.moreIcon}>⋮</Text>
-          )}
-        </Pressable>
+        {!isCapsuleLocked || isOwner ? (
+          <Pressable
+            onPress={() => {
+              void Haptics.selectionAsync().catch(() => {});
+              setActionsMenuVisible(true);
+            }}
+            disabled={deleting}
+            accessibilityRole="button"
+            accessibilityLabel="Menu aksi postingan"
+            style={({ pressed }) => [
+              styles.moreButton,
+              pressed && styles.buttonPressed,
+              deleting && styles.buttonDisabled,
+            ]}
+          >
+            {deleting ? (
+              <ActivityIndicator size="small" color={COLORS.ink} />
+            ) : (
+              <Text style={styles.moreIcon}>⋮</Text>
+            )}
+          </Pressable>
+        ) : null}
       </View>
 
       <Pressable
@@ -892,63 +874,80 @@ export function SpotPostCard({
           onOpenThread(spot);
         }}
         accessibilityRole="button"
-        accessibilityLabel={`Buka utas diskusi ${spot.place_name}`}
+        accessibilityLabel={
+          isCapsuleLocked
+            ? 'Buka Kapsul Waktu Rahasia'
+            : `Buka utas diskusi ${spot.place_name}`
+        }
         style={({ pressed }) => [pressed && styles.polaroidPressed]}
       >
-        <ViewShot
-          ref={polaroidShotRef}
-          options={{ format: 'png', quality: 1, result: 'tmpfile' }}
-          style={styles.polaroidCaptureArea}
-        >
-          <View collapsable={false} style={styles.polaroidCaptureInner}>
-            <View style={styles.photoFrame}>
-              <FilteredSpotImage
-                uri={spot.photo_url}
-                style={styles.photo}
-                contentFit="cover"
-                transition={200}
-              />
-            </View>
-
-            <View style={styles.polaroidBody}>
-              <View style={styles.locationBlock}>
-                <Text style={styles.placeName}>{spot.place_name}</Text>
-                {spot.area_name || categoryMeta ? (
-                  <View style={styles.areaCategoryRow}>
-                    {spot.area_name ? (
-                      <Text style={styles.areaName} numberOfLines={1}>
-                        📍 {spot.area_name}
-                      </Text>
-                    ) : null}
-                    {categoryMeta ? (
-                      <View
-                        style={[
-                          styles.categoryMiniBadge,
-                          { backgroundColor: categoryMeta.bgColor },
-                        ]}
-                      >
-                        <Text style={styles.categoryMiniText}>
-                          {categoryMeta.emoji} {categoryMeta.label}
-                        </Text>
-                      </View>
-                    ) : null}
-                  </View>
-                ) : null}
+        {isCapsuleLocked && resolvedUnlockAt ? (
+          <TimeCapsuleSealedCard
+            authorName={authorName}
+            unlockAt={resolvedUnlockAt}
+            nowMs={nowMs}
+            compact
+          />
+        ) : (
+          <View style={styles.polaroidCaptureArea}>
+            <View collapsable={false} style={styles.polaroidCaptureInner}>
+              <View style={styles.photoFrame}>
+                <FilteredSpotImage
+                  uri={spot.photo_url}
+                  style={styles.photo}
+                  contentFit="cover"
+                  transition={200}
+                />
               </View>
 
-              {trimmedCaption.length > 0 ? (
-                <Text style={styles.caption}>{trimmedCaption}</Text>
-              ) : null}
+              <View style={styles.polaroidBody}>
+                <View style={styles.locationBlock}>
+                  <Text style={styles.placeName}>{spot.place_name}</Text>
+                  {spot.area_name || categoryMeta ? (
+                    <View style={styles.areaCategoryRow}>
+                      {spot.area_name ? (
+                        <Text style={styles.areaName} numberOfLines={1}>
+                          📍 {spot.area_name}
+                        </Text>
+                      ) : null}
+                      {categoryMeta ? (
+                        <View
+                          style={[
+                            styles.categoryMiniBadge,
+                            { backgroundColor: categoryMeta.bgColor },
+                          ]}
+                        >
+                          <Text style={styles.categoryMiniText}>
+                            {categoryMeta.emoji} {categoryMeta.label}
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
+                  ) : null}
+                </View>
 
-              <View style={styles.polaroidStampRow}>
-                <Text style={styles.polaroidStampAuthor} numberOfLines={1}>
-                  JEJAK • {authorName}
-                </Text>
-                <Text style={styles.polaroidStampDate}>{polaroidDate}</Text>
+                {cleanCaption.length > 0 ? (
+                  <Text style={styles.caption}>{cleanCaption}</Text>
+                ) : null}
+
+                {taggedNames.length > 0 ? (
+                  <View style={styles.taggedFriendsPill}>
+                    <Text style={styles.taggedFriendsText} numberOfLines={2}>
+                      🏷️ Bersama: {taggedNames.join(', ')}
+                    </Text>
+                  </View>
+                ) : null}
+
+                <View style={styles.polaroidStampRow}>
+                  <Text style={styles.polaroidStampAuthor} numberOfLines={1}>
+                    JEJAK • {authorName}
+                  </Text>
+                  <Text style={styles.polaroidStampDate}>{polaroidDate}</Text>
+                </View>
               </View>
             </View>
           </View>
-        </ViewShot>
+        )}
       </Pressable>
 
       <View style={styles.reactionBar}>
@@ -992,7 +991,7 @@ export function SpotPostCard({
               pressed && styles.buttonPressed,
             ]}
           >
-            <Text style={styles.addReactionPlus}>+</Text>
+            <Ionicons name="add" size={18} color={COLORS.ink} />
           </Pressable>
         </View>
 
@@ -1008,18 +1007,57 @@ export function SpotPostCard({
             pressed && styles.buttonPressed,
           ]}
         >
-          <Text style={styles.commentToggleEmoji}>💬</Text>
+          <Ionicons
+            name="chatbubble-ellipses-outline"
+            size={16}
+            color={COLORS.ink}
+          />
           <Text style={styles.commentToggleCount}>{commentsCount}</Text>
         </Pressable>
       </View>
 
+      {latestCommentPreview ? (
+        <Pressable
+          onPress={() => {
+            void Haptics.selectionAsync().catch(() => {});
+            onOpenThread(spot);
+          }}
+          accessibilityRole="button"
+          accessibilityLabel={`Lihat komentar terbaru dari ${latestCommentPreview.authorName}`}
+          style={({ pressed }) => [
+            styles.latestCommentPreviewBox,
+            pressed && styles.buttonPressed,
+          ]}
+        >
+          {latestCommentPreview.isReply ? (
+            <Text style={styles.latestCommentReplyCue} numberOfLines={1}>
+              {latestCommentPreview.replyTargetName
+                ? `↳ membalas @${latestCommentPreview.replyTargetName}`
+                : '↳ balasan komentar'}
+            </Text>
+          ) : null}
+          <Text style={styles.latestCommentLine} numberOfLines={1}>
+            <Text style={styles.latestCommentAuthor}>
+              {latestCommentPreview.authorName}
+            </Text>{' '}
+            {latestCommentPreview.cleanText}
+          </Text>
+          {commentsCount > 1 ? (
+            <Text style={styles.latestCommentMoreText}>
+              Lihat semua {commentsCount} komentar
+            </Text>
+          ) : null}
+        </Pressable>
+      ) : null}
+
       <SpotActionsModal
         visible={actionsMenuVisible}
-        placeName={spot.place_name}
+        placeName={isCapsuleLocked ? 'Kapsul Waktu Rahasia' : spot.place_name}
         isOwner={isOwner}
-        busy={savingPolaroid || deleting}
+        isLockedCapsule={isCapsuleLocked}
+        busy={deleting}
         onClose={() => setActionsMenuVisible(false)}
-        onSaveToGallery={() => void handleSaveToGallery()}
+        onSaveToGallery={() => setExportModalVisible(true)}
         onEdit={() => onEdit(spot)}
         onDelete={() => onDelete(spot)}
       />
@@ -1039,6 +1077,25 @@ export function SpotPostCard({
         onSelectEmoji={handleSelectPickerEmoji}
       />
     </RetroCard>
+
+      {!isCapsuleLocked ? (
+        <PolaroidExportModal
+          visible={exportModalVisible}
+          placeName={spot.place_name}
+          photoUrl={spot.photo_url}
+          areaName={spot.area_name}
+          latitude={spot.latitude}
+          longitude={spot.longitude}
+          category={spot.category}
+          caption={cleanCaption}
+          authorName={authorName}
+          partyName={partyName}
+          formattedDate={polaroidDate}
+          customCategories={customCategories}
+          onClose={() => setExportModalVisible(false)}
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -1046,6 +1103,7 @@ const styles = StyleSheet.create({
   card: {
     width: '100%',
     padding: 12,
+    paddingBottom: 14,
   },
   cardHeader: {
     flexDirection: 'row',
@@ -1064,9 +1122,16 @@ const styles = StyleSheet.create({
   authorMeta: {
     flex: 1,
     minWidth: 0,
-    gap: 1,
+    gap: 2,
+  },
+  authorNameRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
   },
   authorName: {
+    flexShrink: 1,
     fontFamily: FONTS.monoBold,
     fontSize: 13,
     color: COLORS.ink,
@@ -1170,6 +1235,22 @@ const styles = StyleSheet.create({
     lineHeight: 19,
     color: COLORS.ink,
   },
+  taggedFriendsPill: {
+    alignSelf: 'flex-start',
+    maxWidth: '100%',
+    backgroundColor: '#FAF0C8',
+    borderWidth: 1.5,
+    borderColor: COLORS.ink,
+    borderRadius: 7,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  taggedFriendsText: {
+    fontFamily: FONTS.monoBold,
+    fontSize: 11,
+    lineHeight: 15,
+    color: COLORS.ink,
+  },
   polaroidStampRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1253,12 +1334,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  addReactionPlus: {
-    fontFamily: FONTS.pixelBold,
-    fontSize: 15,
-    color: COLORS.ink,
-    includeFontPadding: false,
-  },
   commentToggleButton: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1270,13 +1345,41 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     paddingHorizontal: 10,
   },
-  commentToggleEmoji: {
-    fontSize: 14,
-  },
   commentToggleCount: {
     fontFamily: FONTS.monoBold,
     fontSize: 12,
     color: COLORS.ink,
+  },
+  latestCommentPreviewBox: {
+    marginTop: 12,
+    backgroundColor: COLORS.surfaceMuted,
+    borderWidth: 1.5,
+    borderColor: COLORS.ink,
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    gap: 2,
+  },
+  latestCommentReplyCue: {
+    fontFamily: FONTS.monoBold,
+    fontSize: 10,
+    color: COLORS.inkMuted,
+  },
+  latestCommentLine: {
+    fontFamily: FONTS.mono,
+    fontSize: 11.5,
+    lineHeight: 16,
+    color: COLORS.ink,
+  },
+  latestCommentAuthor: {
+    fontFamily: FONTS.monoBold,
+    color: COLORS.ink,
+  },
+  latestCommentMoreText: {
+    fontFamily: FONTS.monoBold,
+    fontSize: 10.5,
+    color: COLORS.inkMuted,
+    marginTop: 1,
   },
   modalBackdrop: {
     flex: 1,
@@ -1424,13 +1527,11 @@ const styles = StyleSheet.create({
     backgroundColor: '#FBE8EA',
     borderColor: COLORS.danger,
   },
-  actionOptionIcon: {
-    fontFamily: FONTS.pixelBold,
-    fontSize: 14,
-    color: COLORS.ink,
-    width: 18,
-    textAlign: 'center',
-    includeFontPadding: false,
+  actionOptionIconBox: {
+    width: 22,
+    height: 22,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   actionOptionText: {
     fontFamily: FONTS.monoBold,

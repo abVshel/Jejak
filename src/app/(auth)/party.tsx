@@ -306,11 +306,13 @@ export default function PartyScreen() {
     <SafeAreaView style={styles.safeArea}>
       <KeyboardAvoidingView
         style={styles.keyboardView}
-        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        behavior="padding"
+        keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : 12}
       >
         <ScrollView
           contentContainerStyle={styles.scrollContent}
           keyboardShouldPersistTaps="handled"
+          automaticallyAdjustKeyboardInsets
           showsVerticalScrollIndicator={false}
         >
           <View style={styles.headerBlock}>
@@ -474,14 +476,16 @@ export default function PartyScreen() {
             </View>
           </RetroCard>
 
-          <RetroButton
-            title={signingOut ? 'KELUAR...' : 'KELUAR AKUN'}
-            onPress={handleSignOut}
-            loading={signingOut}
-            disabled={isBusy && !signingOut}
-            variant="surface"
-            style={styles.signOutButton}
-          />
+          {!showBackButton ? (
+            <RetroButton
+              title={signingOut ? 'KELUAR...' : 'KELUAR AKUN'}
+              onPress={handleSignOut}
+              loading={signingOut}
+              disabled={isBusy && !signingOut}
+              variant="surface"
+              style={styles.signOutButton}
+            />
+          ) : null}
         </ScrollView>
       </KeyboardAvoidingView>
     </SafeAreaView>
@@ -500,7 +504,8 @@ const styles = StyleSheet.create({
     flexGrow: 1,
     justifyContent: 'center',
     paddingHorizontal: 20,
-    paddingVertical: 24,
+    paddingTop: 24,
+    paddingBottom: 36,
     gap: 18,
   },
   headerBlock: {
@@ -542,17 +547,20 @@ const styles = StyleSheet.create({
   },
   cardTitleRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 8,
   },
   cardTitle: {
+    flexShrink: 1,
     fontFamily: FONTS.pixelBold,
     fontSize: 14,
     color: COLORS.ink,
     includeFontPadding: false,
   },
   pillBadge: {
+    flexShrink: 0,
     backgroundColor: COLORS.gold,
     borderWidth: 1.5,
     borderColor: COLORS.ink,

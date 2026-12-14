@@ -17,6 +17,7 @@ import { COLORS, FONTS, RETRO_BORDER, RETRO_SHADOW_OFFSET } from '@/constants/th
 export type RetroButtonVariant =
   | 'primary'
   | 'secondary'
+  | 'success'
   | 'gold'
   | 'surface'
   | 'muted';
@@ -42,6 +43,10 @@ const VARIANT_STYLES: Record<
   },
   secondary: {
     backgroundColor: COLORS.secondary,
+    textColor: COLORS.surface,
+  },
+  success: {
+    backgroundColor: COLORS.success,
     textColor: COLORS.surface,
   },
   gold: {

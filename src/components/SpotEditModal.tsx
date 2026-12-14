@@ -98,7 +98,7 @@ export function SpotEditModal({
     >
       <KeyboardAvoidingView
         style={styles.backdrop}
-        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        behavior="padding"
       >
         <Animated.View
           style={[styles.wrapper, { transform: [{ scale: modalScale }] }]}

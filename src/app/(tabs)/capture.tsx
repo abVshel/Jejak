@@ -1,3 +1,4 @@
+import Ionicons from '@expo/vector-icons/Ionicons';
 import {
   CameraView,
   useCameraPermissions,
@@ -11,7 +12,7 @@ import * as Location from 'expo-location';
 import { useFocusEffect, useRouter } from 'expo-router';
 import * as SecureStore from 'expo-secure-store';
 import { SymbolView } from 'expo-symbols';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Animated,
@@ -35,23 +36,34 @@ import {
   PHOTO_FILTER_PRESETS,
   type SpotPhotoFilter,
 } from '@/components/FilteredSpotImage';
+import { PolaroidEjectTransition } from '@/components/PolaroidEjectTransition';
+import { RetroAvatar } from '@/components/RetroAvatar';
 import { RetroButton } from '@/components/RetroButton';
 import { RetroCard } from '@/components/RetroCard';
+import { RetroTimeScrollerModal } from '@/components/RetroTimeScrollerModal';
 import { StorageCleanupModal } from '@/components/StorageCleanupModal';
-import {
-  SPOT_CATEGORIES,
-  type SpotCategory,
-} from '@/constants/spotCategories';
 import { COLORS, FONTS, RETRO_SHADOW_OFFSET } from '@/constants/theme';
 import { useAlert } from '@/context/AlertContext';
 import { useAuth } from '@/context/AuthContext';
-import { sendCalmPartyNotification } from '@/lib/notifications';
+import { withTimeout } from '@/lib/asyncTimeout';
+import {
+  base64ToArrayBuffer,
+  enqueueOfflineSpot,
+  isNetworkOrOfflineError,
+  publishSpotPayload,
+} from '@/lib/offlineSpotQueue';
 import {
   fetchGlobalSpotCount,
   GLOBAL_SPOT_LIMIT_THRESHOLD,
   GLOBAL_SPOT_WARNING_THRESHOLD,
 } from '@/lib/spotStorage';
-import { supabase } from '@/lib/supabase';
+import {
+  TIME_CAPSULE_OPTIONS,
+  type TimeCapsulePresetId,
+  computeCapsuleUnlockAt,
+  formatCapsuleUnlockSchedule,
+  formatCustomCapsuleButtonSummary,
+} from '@/lib/timeCapsule';
 
 interface Coordinates {
   latitude: number;
@@ -71,45 +83,6 @@ type LocationSnapshotResult =
   | {
       status: 'error';
     };
-
-const BASE64_CHARS =
-  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-const BASE64_LOOKUP = new Uint8Array(256);
-for (let i = 0; i < BASE64_CHARS.length; i += 1) {
-  BASE64_LOOKUP[BASE64_CHARS.charCodeAt(i)] = i;
-}
-
-function base64ToArrayBuffer(rawBase64: string): ArrayBuffer {
-  const clean = rawBase64
-    .replace(/^data:[^;]+;base64,/, '')
-    .replace(/[\r\n\s]/g, '');
-  let bufferLength = Math.floor((clean.length * 3) / 4);
-  if (clean.endsWith('==')) {
-    bufferLength -= 2;
-  } else if (clean.endsWith('=')) {
-    bufferLength -= 1;
-  }
-
-  const bytes = new Uint8Array(bufferLength);
-  let p = 0;
-
-  for (let i = 0; i < clean.length; i += 4) {
-    const encoded1 = BASE64_LOOKUP[clean.charCodeAt(i)];
-    const encoded2 = BASE64_LOOKUP[clean.charCodeAt(i + 1)];
-    const encoded3 = BASE64_LOOKUP[clean.charCodeAt(i + 2)];
-    const encoded4 = BASE64_LOOKUP[clean.charCodeAt(i + 3)];
-
-    bytes[p++] = (encoded1 << 2) | (encoded2 >> 4);
-    if (p < bufferLength) {
-      bytes[p++] = ((encoded2 & 15) << 4) | (encoded3 >> 2);
-    }
-    if (p < bufferLength) {
-      bytes[p++] = ((encoded3 & 3) << 6) | (encoded4 & 63);
-    }
-  }
-
-  return bytes.buffer;
-}
 
 const SHUTTER_MUTE_STORAGE_KEY = 'jejak_camera_shutter_muted';
 
@@ -244,35 +217,62 @@ async function fetchLocationSnapshot(
       maxAge: 120_000,
     });
 
-    if (lastKnown && onQuickUpdate) {
-      const quickCoords: Coordinates = {
+    let quickCoordsSnapshot: Coordinates | null = null;
+    let quickAreaSnapshot = 'Lokasi Terdeteksi';
+
+    if (lastKnown) {
+      quickCoordsSnapshot = {
         latitude: lastKnown.coords.latitude,
         longitude: lastKnown.coords.longitude,
       };
       try {
-        const quickPlaces = await Location.reverseGeocodeAsync(quickCoords);
+        const quickPlaces = await withTimeout(
+          Location.reverseGeocodeAsync(quickCoordsSnapshot),
+          4_000,
+          'Reverse geocode timeout'
+        );
         if (quickPlaces.length > 0) {
-          onQuickUpdate(quickCoords, formatAreaName(quickPlaces[0]));
-        } else {
-          onQuickUpdate(quickCoords, 'Lokasi Terdeteksi');
+          quickAreaSnapshot = formatAreaName(quickPlaces[0]);
         }
       } catch {
-        onQuickUpdate(quickCoords, 'Lokasi Terdeteksi');
+        quickAreaSnapshot = 'Lokasi Terdeteksi';
+      }
+      if (onQuickUpdate) {
+        onQuickUpdate(quickCoordsSnapshot, quickAreaSnapshot);
       }
     }
 
-    const current = await Location.getCurrentPositionAsync({
-      accuracy: Location.Accuracy.Balanced,
-    });
-
-    const freshCoords: Coordinates = {
-      latitude: current.coords.latitude,
-      longitude: current.coords.longitude,
-    };
+    let freshCoords: Coordinates | null = null;
+    try {
+      const current = await withTimeout(
+        Location.getCurrentPositionAsync({
+          accuracy: Location.Accuracy.Balanced,
+        }),
+        12_000,
+        'GPS timeout'
+      );
+      freshCoords = {
+        latitude: current.coords.latitude,
+        longitude: current.coords.longitude,
+      };
+    } catch {
+      if (quickCoordsSnapshot) {
+        return {
+          status: 'granted',
+          coords: quickCoordsSnapshot,
+          areaName: quickAreaSnapshot,
+        };
+      }
+      return { status: 'error' };
+    }
 
     let resolvedArea = 'Lokasi Terdeteksi';
     try {
-      const places = await Location.reverseGeocodeAsync(freshCoords);
+      const places = await withTimeout(
+        Location.reverseGeocodeAsync(freshCoords),
+        5_000,
+        'Reverse geocode timeout'
+      );
       if (places.length > 0) {
         resolvedArea = formatAreaName(places[0]);
       }
@@ -293,7 +293,7 @@ async function fetchLocationSnapshot(
 export default function CaptureScreen() {
   const router = useRouter();
   const { showAlert } = useAlert();
-  const { user, profile, party } = useAuth();
+  const { user, profile, party, partyMembers } = useAuth();
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
 
   const cameraRef = useRef<CameraView | null>(null);
@@ -312,9 +312,18 @@ export default function CaptureScreen() {
 
   const [capturedPhoto, setCapturedPhoto] =
     useState<CameraCapturedPicture | null>(null);
-  const [selectedFilter, setSelectedFilter] = useState<SpotPhotoFilter>('asli');
-  const [selectedCategory, setSelectedCategory] =
-    useState<SpotCategory | null>(null);
+  const [showEjectTransition, setShowEjectTransition] = useState(false);
+  const [selectedFilter, setSelectedFilter] =
+    useState<SpotPhotoFilter>('original');
+  const [selectedCategory, setSelectedCategory] = useState<string | null>(null);
+  const [selectedTimeCapsule, setSelectedTimeCapsule] =
+    useState<TimeCapsulePresetId>('now');
+  const [customCapsuleUnlockAt, setCustomCapsuleUnlockAt] = useState<
+    string | null
+  >(null);
+  const [timeScrollerVisible, setTimeScrollerVisible] = useState(false);
+  const [taggedUserIds, setTaggedUserIds] = useState<string[]>([]);
+  const [saveToGalleryShelf, setSaveToGalleryShelf] = useState(false);
   const [placeName, setPlaceName] = useState('');
   const [caption, setCaption] = useState('');
   const [uploading, setUploading] = useState(false);
@@ -329,6 +338,18 @@ export default function CaptureScreen() {
   const alertedQuotaTierRef = useRef<'none' | 'warning' | 'full'>('none');
 
   const isLeader = Boolean(party && user && party.created_by === user.id);
+  const partyCategories = useMemo(
+    () => party?.custom_categories ?? [],
+    [party?.custom_categories]
+  );
+  const activeSelectedCategory = useMemo(
+    () =>
+      selectedCategory &&
+      partyCategories.some((item) => item.id === selectedCategory)
+        ? selectedCategory
+        : null,
+    [selectedCategory, partyCategories]
+  );
   const isStorageWarning =
     globalSpotCount !== null &&
     globalSpotCount >= GLOBAL_SPOT_WARNING_THRESHOLD;
@@ -491,6 +512,7 @@ export default function CaptureScreen() {
         active = false;
         setIsScreenFocused(false);
         setCameraReady(false);
+        setShowEjectTransition(false);
       };
     }, [presentQuotaAlert])
   );
@@ -633,12 +655,12 @@ export default function CaptureScreen() {
   }, [isScreenFocused, cameraPermission?.granted, capturedPhoto, recOpacity]);
 
   useEffect(() => {
-    if (!capturedPhoto) return;
+    if (!capturedPhoto || showEjectTransition) return;
 
     polaroidScale.setValue(0.92);
     polaroidTranslateY.setValue(18);
 
-    Animated.parallel([
+    const entranceAnim = Animated.parallel([
       Animated.spring(polaroidScale, {
         toValue: 1,
         useNativeDriver: Platform.OS !== 'web',
@@ -651,8 +673,17 @@ export default function CaptureScreen() {
         speed: 22,
         bounciness: 10,
       }),
-    ]).start();
-  }, [capturedPhoto, polaroidScale, polaroidTranslateY]);
+    ]);
+
+    entranceAnim.start();
+    return () => {
+      entranceAnim.stop();
+    };
+  }, [capturedPhoto, showEjectTransition, polaroidScale, polaroidTranslateY]);
+
+  const handleFinishEjectTransition = useCallback(() => {
+    setShowEjectTransition(false);
+  }, []);
 
   const handleRequestCamera = async () => {
     if (cameraPermission && !cameraPermission.canAskAgain) {
@@ -701,14 +732,24 @@ export default function CaptureScreen() {
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
 
     try {
-      const photo = await cameraRef.current.takePictureAsync({
-        quality: 0.9,
-        base64: true,
-        shutterSound: !isMuted,
-      });
+      const photo = await withTimeout(
+        cameraRef.current.takePictureAsync({
+          quality: 0.9,
+          base64: true,
+          shutterSound: false,
+        }),
+        12_000,
+        'Kamera terlalu lama merespons. Coba jepret lagi ya.'
+      );
 
       if (photo) {
-        setSelectedFilter('asli');
+        setSelectedFilter('original');
+        setSelectedTimeCapsule('now');
+        setCustomCapsuleUnlockAt(null);
+        setTimeScrollerVisible(false);
+        setTaggedUserIds([]);
+        setSaveToGalleryShelf(false);
+        setShowEjectTransition(true);
         setCapturedPhoto(photo);
       } else {
         setCameraError('Foto gagal diambil. Coba jepret sekali lagi ya.');
@@ -722,9 +763,15 @@ export default function CaptureScreen() {
 
   const handleRetake = () => {
     if (uploading) return;
+    setShowEjectTransition(false);
     setCapturedPhoto(null);
-    setSelectedFilter('asli');
+    setSelectedFilter('original');
     setSelectedCategory(null);
+    setSelectedTimeCapsule('now');
+    setCustomCapsuleUnlockAt(null);
+    setTimeScrollerVisible(false);
+    setTaggedUserIds([]);
+    setSaveToGalleryShelf(false);
     setPlaceName('');
     setCaption('');
     setFormError(null);
@@ -757,7 +804,17 @@ export default function CaptureScreen() {
     setUploading(true);
 
     try {
-      const latestGlobalCount = await refreshStorageQuota(false);
+      let latestGlobalCount: number | null = null;
+      try {
+        latestGlobalCount = await withTimeout(
+          refreshStorageQuota(false),
+          5_000,
+          'QUOTA_TIMEOUT'
+        );
+      } catch {
+        latestGlobalCount = null;
+      }
+
       if (
         latestGlobalCount !== null &&
         latestGlobalCount >= GLOBAL_SPOT_LIMIT_THRESHOLD
@@ -803,6 +860,7 @@ export default function CaptureScreen() {
         }
       }
 
+      let compressedUri = capturedPhoto.uri;
       let rawBase64 = '';
 
       try {
@@ -810,12 +868,19 @@ export default function CaptureScreen() {
         if (!capturedPhoto.width || capturedPhoto.width > 1080) {
           context.resize({ width: 1080 });
         }
-        const rendered = await context.renderAsync();
-        const compressed = await rendered.saveAsync({
-          compress: 0.8,
-          format: SaveFormat.JPEG,
-          base64: true,
-        });
+        const compressed = await withTimeout(
+          (async () => {
+            const rendered = await context.renderAsync();
+            return rendered.saveAsync({
+              compress: 0.8,
+              format: SaveFormat.JPEG,
+              base64: true,
+            });
+          })(),
+          15_000,
+          'COMPRESS_TIMEOUT'
+        );
+        compressedUri = compressed.uri ?? capturedPhoto.uri;
         rawBase64 = compressed.base64 ?? '';
       } catch {
         rawBase64 =
@@ -831,73 +896,124 @@ export default function CaptureScreen() {
         return;
       }
 
-      const filePath = `${party.id}/${user.id}_${Date.now()}_${selectedFilter}.jpg`;
-      const fileBuffer = base64ToArrayBuffer(rawBase64);
+      const normalizedCategory =
+        typeof activeSelectedCategory === 'string' &&
+        activeSelectedCategory.trim().length > 0
+          ? activeSelectedCategory.trim()
+          : null;
+      const unlockAtIso = computeCapsuleUnlockAt(
+        selectedTimeCapsule,
+        Date.now(),
+        customCapsuleUnlockAt
+      );
+      const baseCaption = trimmedCaption.length > 0 ? trimmedCaption : null;
+      const taggableIds = new Set(
+        partyMembers
+          .filter((member) => member.user_id !== user.id)
+          .map((member) => member.user_id)
+      );
+      const selectedTagsSnapshot = taggedUserIds.filter((id) =>
+        taggableIds.has(id)
+      );
+      const uploaderName = profile?.username?.trim() || 'Teman party';
+      const photoBuffer = base64ToArrayBuffer(rawBase64);
 
-      const { error: uploadError } = await supabase.storage
-        .from('spot-photos')
-        .upload(filePath, fileBuffer, {
-          contentType: 'image/jpeg',
-          upsert: false,
+      const resetCaptureForm = () => {
+        setCapturedPhoto(null);
+        setSelectedFilter('original');
+        setSelectedCategory(null);
+        setSelectedTimeCapsule('now');
+        setCustomCapsuleUnlockAt(null);
+        setTimeScrollerVisible(false);
+        setTaggedUserIds([]);
+        setSaveToGalleryShelf(false);
+        setPlaceName('');
+        setCaption('');
+        setFormError(null);
+      };
+
+      try {
+        await publishSpotPayload({
+          partyId: party.id,
+          partyName: party.name,
+          userId: user.id,
+          uploaderName,
+          placeName: trimmedPlace,
+          caption: baseCaption,
+          filter: selectedFilter,
+          category: normalizedCategory,
+          latitude: activeCoords.latitude,
+          longitude: activeCoords.longitude,
+          areaName: activeArea,
+          unlockAtIso,
+          taggedUserIds: selectedTagsSnapshot,
+          saveToGallery: saveToGalleryShelf,
+          photoBuffer,
         });
 
-      if (uploadError) {
-        setFormError('Foto gagal diunggah. Periksa koneksi internetmu ya.');
+        void Haptics.notificationAsync(
+          Haptics.NotificationFeedbackType.Success
+        ).catch(() => {});
+        resetCaptureForm();
+        router.replace('/');
+      } catch (publishError) {
+        if (isNetworkOrOfflineError(publishError)) {
+          await enqueueOfflineSpot({
+            userId: user.id,
+            partyId: party.id,
+            partyName: party.name,
+            uploaderName,
+            sourcePhotoUri: compressedUri,
+            photoBase64: rawBase64,
+            placeName: trimmedPlace,
+            caption: baseCaption,
+            filter: selectedFilter,
+            category: normalizedCategory,
+            latitude: activeCoords.latitude,
+            longitude: activeCoords.longitude,
+            areaName: activeArea,
+            unlockAtIso,
+            taggedUserIds: selectedTagsSnapshot,
+            saveToGallery: saveToGalleryShelf,
+          });
+
+          void Haptics.notificationAsync(
+            Haptics.NotificationFeedbackType.Warning
+          ).catch(() => {});
+          resetCaptureForm();
+          router.replace('/');
+          showAlert({
+            title: 'Tersimpan di Antrean Offline',
+            message:
+              'Tersimpan di Antrean Offline • Akan otomatis diunggah saat sinyal kembali',
+          });
+          return;
+        }
+
+        const failureMessage =
+          publishError instanceof Error && publishError.message
+            ? publishError.message
+            : 'Gagal menyimpan jejak spot ini. Coba lagi sebentar ya.';
+        setFormError(failureMessage);
         void Haptics.notificationAsync(
           Haptics.NotificationFeedbackType.Error
         ).catch(() => {});
-        return;
+        showAlert({
+          title: 'Gagal Menyimpan Spot',
+          message: failureMessage,
+        });
       }
-
-      const {
-        data: { publicUrl },
-      } = supabase.storage.from('spot-photos').getPublicUrl(filePath);
-
-      const { error: insertError } = await supabase.from('spots').insert({
-        party_id: party.id,
-        user_id: user.id,
-        place_name: trimmedPlace,
-        caption: trimmedCaption.length > 0 ? trimmedCaption : null,
-        photo_url: publicUrl,
-        category: selectedCategory,
-        latitude: activeCoords.latitude,
-        longitude: activeCoords.longitude,
-        area_name: activeArea,
-      });
-
-      if (insertError) {
-        void supabase.storage.from('spot-photos').remove([filePath]);
-        setFormError('Gagal menyimpan jejak spot ini. Coba lagi sebentar ya.');
-        void Haptics.notificationAsync(
-          Haptics.NotificationFeedbackType.Error
-        ).catch(() => {});
-        return;
-      }
-
-      void Haptics.notificationAsync(
-        Haptics.NotificationFeedbackType.Success
-      ).catch(() => {});
-
-      const uploaderName = profile?.username?.trim() || 'Teman party';
-      void sendCalmPartyNotification({
-        partyId: party.id,
-        title: party.name,
-        body: `${uploaderName} menandai jejak baru di ${trimmedPlace}`,
-        excludeUserId: user.id,
-      });
-
-      setCapturedPhoto(null);
-      setSelectedFilter('asli');
-      setSelectedCategory(null);
-      setPlaceName('');
-      setCaption('');
-      setFormError(null);
-      router.replace('/');
     } catch {
-      setFormError('Terjadi gangguan koneksi. Coba lagi sebentar ya.');
+      const failureMessage =
+        'Terjadi gangguan saat memproses foto. Coba lagi sebentar ya.';
+      setFormError(failureMessage);
       void Haptics.notificationAsync(
         Haptics.NotificationFeedbackType.Error
       ).catch(() => {});
+      showAlert({
+        title: 'Gagal Menyimpan Spot',
+        message: failureMessage,
+      });
     } finally {
       setUploading(false);
     }
@@ -1018,11 +1134,13 @@ export default function CaptureScreen() {
       <SafeAreaView edges={['top', 'left', 'right']} style={styles.safeArea}>
         <KeyboardAvoidingView
           style={styles.keyboardView}
-          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          behavior="padding"
+          keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : 12}
         >
           <ScrollView
             contentContainerStyle={styles.previewScrollContent}
             keyboardShouldPersistTaps="handled"
+            automaticallyAdjustKeyboardInsets
             showsVerticalScrollIndicator={false}
           >
             <View style={styles.previewHeader}>
@@ -1073,54 +1191,79 @@ export default function CaptureScreen() {
               </RetroCard>
             </Animated.View>
 
-            <View style={styles.filterPresetRow}>
-              {PHOTO_FILTER_PRESETS.map((preset) => {
-                const isSelected = selectedFilter === preset.id;
-                return (
-                  <Pressable
-                    key={preset.id}
-                    onPress={() => {
-                      if (uploading || selectedFilter === preset.id) return;
-                      void Haptics.selectionAsync().catch(() => {});
-                      setSelectedFilter(preset.id);
-                    }}
-                    disabled={uploading}
-                    accessibilityRole="button"
-                    accessibilityLabel={`Efek foto ${preset.label}`}
-                    style={styles.filterPresetWrapper}
-                  >
-                    {({ pressed }) => (
-                      <>
-                        <View
-                          pointerEvents="none"
-                          style={styles.filterPresetShadow}
-                        />
-                        <View
-                          style={[
-                            styles.filterPresetFace,
-                            isSelected && styles.filterPresetFaceActive,
-                            pressed &&
-                              !uploading &&
-                              styles.filterPresetFacePressed,
-                          ]}
+            <View style={styles.filterSection}>
+              <View style={styles.filterSectionHeader}>
+                <Text style={styles.filterSectionLabel}>ROLL FILM ANALOG</Text>
+                <Text style={styles.filterActiveLabel}>
+                  {PHOTO_FILTER_PRESETS.find((p) => p.id === selectedFilter)
+                    ?.label ?? 'Original'}
+                </Text>
+              </View>
+
+              <View style={styles.filterGrid}>
+                {[
+                  PHOTO_FILTER_PRESETS.slice(0, 2),
+                  PHOTO_FILTER_PRESETS.slice(2, 4),
+                ].map((rowPresets, rowIndex) => (
+                  <View key={`filter-row-${rowIndex}`} style={styles.filterRow}>
+                    {rowPresets.map((preset) => {
+                      const isSelected = selectedFilter === preset.id;
+                      return (
+                        <Pressable
+                          key={preset.id}
+                          onPress={() => {
+                            if (uploading || selectedFilter === preset.id) {
+                              return;
+                            }
+                            void Haptics.selectionAsync().catch(() => {});
+                            setSelectedFilter(preset.id);
+                          }}
+                          disabled={uploading}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Roll film ${preset.label}`}
+                          style={styles.filterPresetWrapper}
                         >
-                          <Text
-                            style={[
-                              styles.filterPresetText,
-                              isSelected && styles.filterPresetTextActive,
-                            ]}
-                            numberOfLines={1}
-                            adjustsFontSizeToFit
-                            minimumFontScale={0.8}
-                          >
-                            {preset.label}
-                          </Text>
-                        </View>
-                      </>
-                    )}
-                  </Pressable>
-                );
-              })}
+                          {({ pressed }) => (
+                            <>
+                              <View
+                                pointerEvents="none"
+                                style={styles.filterPresetShadow}
+                              />
+                              <View
+                                style={[
+                                  styles.filterPresetFace,
+                                  isSelected && styles.filterPresetFaceActive,
+                                  pressed &&
+                                    !uploading &&
+                                    styles.filterPresetFacePressed,
+                                ]}
+                              >
+                                <View
+                                  style={[
+                                    styles.filterSwatchDot,
+                                    { backgroundColor: preset.swatchColor },
+                                  ]}
+                                />
+                                <Text
+                                  style={[
+                                    styles.filterPresetText,
+                                    isSelected && styles.filterPresetTextActive,
+                                  ]}
+                                  numberOfLines={1}
+                                  adjustsFontSizeToFit
+                                  minimumFontScale={0.82}
+                                >
+                                  {preset.label}
+                                </Text>
+                              </View>
+                            </>
+                          )}
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                ))}
+              </View>
             </View>
 
             <RetroCard style={styles.formCard}>
@@ -1138,42 +1281,44 @@ export default function CaptureScreen() {
                   />
                 </View>
 
-                <View style={styles.categoryRow}>
-                  {SPOT_CATEGORIES.map((category) => {
-                    const isActive = selectedCategory === category.id;
-                    return (
-                      <Pressable
-                        key={category.id}
-                        onPress={() => {
-                          if (uploading) return;
-                          void Haptics.selectionAsync().catch(() => {});
-                          setSelectedCategory((prev) =>
-                            prev === category.id ? null : category.id
-                          );
-                        }}
-                        disabled={uploading}
-                        accessibilityRole="button"
-                        accessibilityLabel={`Kategori ${category.label}`}
-                        style={({ pressed }) => [
-                          styles.categoryPill,
-                          isActive && {
-                            backgroundColor: '#E9B84A',
-                          },
-                          pressed && !uploading && styles.categoryPillPressed,
-                        ]}
-                      >
-                        <Text
-                          style={[
-                            styles.categoryPillText,
-                            isActive && styles.categoryPillTextActive,
+                {partyCategories.length > 0 ? (
+                  <View style={styles.categoryRow}>
+                    {partyCategories.map((category) => {
+                      const isActive = activeSelectedCategory === category.id;
+                      return (
+                        <Pressable
+                          key={category.id}
+                          onPress={() => {
+                            if (uploading) return;
+                            void Haptics.selectionAsync().catch(() => {});
+                            setSelectedCategory((prev) =>
+                              prev === category.id ? null : category.id
+                            );
+                          }}
+                          disabled={uploading}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Kategori ${category.label}`}
+                          style={({ pressed }) => [
+                            styles.categoryPill,
+                            isActive && {
+                              backgroundColor: '#E9B84A',
+                            },
+                            pressed && !uploading && styles.categoryPillPressed,
                           ]}
                         >
-                          {category.emoji} {category.label}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
+                          <Text
+                            style={[
+                              styles.categoryPillText,
+                              isActive && styles.categoryPillTextActive,
+                            ]}
+                          >
+                            {category.emoji} {category.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                ) : null}
 
                 <View style={styles.fieldGroup}>
                   <Text style={styles.inputLabel}>CATATAN SINGKAT (OPSIONAL)</Text>
@@ -1189,6 +1334,226 @@ export default function CaptureScreen() {
                     style={[styles.input, styles.captionInput]}
                   />
                 </View>
+
+                <View style={styles.capsuleSection}>
+                  <View style={styles.capsuleLabelRow}>
+                    <Text style={styles.inputLabel}>KAPSUL WAKTU</Text>
+                    {selectedTimeCapsule !== 'now' ? (
+                      <View style={styles.capsuleActiveTag}>
+                        <Text style={styles.capsuleActiveTagText}>TERSEGEL</Text>
+                      </View>
+                    ) : null}
+                  </View>
+
+                  <View style={styles.capsuleRows}>
+                    {[
+                      TIME_CAPSULE_OPTIONS.slice(0, 2),
+                      TIME_CAPSULE_OPTIONS.slice(2, 4),
+                    ].map((rowOptions, rowIndex) => (
+                      <View
+                        key={`capsule-row-${rowIndex}`}
+                        style={styles.capsuleRow}
+                      >
+                        {rowOptions.map((option) => {
+                          const isActive = selectedTimeCapsule === option.id;
+                          const customSummary =
+                            option.id === 'custom' && customCapsuleUnlockAt
+                              ? formatCustomCapsuleButtonSummary(
+                                  customCapsuleUnlockAt
+                                )
+                              : '';
+
+                          return (
+                            <Pressable
+                              key={option.id}
+                              onPress={() => {
+                                void Haptics.selectionAsync().catch(() => {});
+                                if (option.id === 'custom') {
+                                  setTimeScrollerVisible(true);
+                                  return;
+                                }
+                                setSelectedTimeCapsule(option.id);
+                              }}
+                              disabled={uploading}
+                              accessibilityRole="button"
+                              accessibilityLabel={
+                                customSummary
+                                  ? `Kapsul waktu ${option.label} (${customSummary})`
+                                  : `Kapsul waktu ${option.label}`
+                              }
+                              style={({ pressed }) => [
+                                styles.capsulePill,
+                                isActive && styles.capsulePillActive,
+                                pressed &&
+                                  !uploading &&
+                                  styles.categoryPillPressed,
+                              ]}
+                            >
+                              <View style={styles.capsulePillTextGroup}>
+                                <Text
+                                  style={[
+                                    styles.capsulePillText,
+                                    isActive && styles.capsulePillTextActive,
+                                  ]}
+                                  numberOfLines={1}
+                                  adjustsFontSizeToFit
+                                  minimumFontScale={0.78}
+                                >
+                                  {option.label}
+                                </Text>
+                                {customSummary ? (
+                                  <Text
+                                    style={[
+                                      styles.capsuleCustomSubText,
+                                      isActive &&
+                                        styles.capsuleCustomSubTextActive,
+                                    ]}
+                                    numberOfLines={1}
+                                  >
+                                    • {customSummary}
+                                  </Text>
+                                ) : null}
+                              </View>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    ))}
+                  </View>
+
+                  {selectedTimeCapsule !== 'now' ? (
+                    <View style={styles.capsuleHintBox}>
+                      <Text style={styles.capsuleHintText}>
+                        ⏳ Ruang Gelap Aktif: foto, nama tempat &amp; catatan
+                        tersembunyi dari semua anggota party
+                        {selectedTimeCapsule === 'custom' &&
+                        customCapsuleUnlockAt
+                          ? ` (${formatCapsuleUnlockSchedule(customCapsuleUnlockAt)}).`
+                          : ' sampai waktunya terbuka.'}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+
+                <View style={styles.capsuleSection}>
+                  <View style={styles.capsuleLabelRow}>
+                    <Text style={styles.inputLabel}>
+                      TAG TEMAN DI FOTO INI
+                    </Text>
+                    {taggedUserIds.length > 0 ? (
+                      <View style={styles.tagCountBadge}>
+                        <Text style={styles.tagCountBadgeText}>
+                          {taggedUserIds.length} DITANDAI
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+
+                  {partyMembers.filter((m) => m.user_id !== user?.id).length >
+                  0 ? (
+                    <View style={styles.tagMembersWrap}>
+                      {partyMembers
+                        .filter((m) => m.user_id !== user?.id)
+                        .map((member) => {
+                          const isTagged = taggedUserIds.includes(
+                            member.user_id
+                          );
+                          const memberName =
+                            member.profile?.username?.trim() || 'Teman party';
+                          const avatarColor =
+                            member.profile?.avatar_color || COLORS.primary;
+                          return (
+                            <Pressable
+                              key={member.user_id}
+                              onPress={() => {
+                                if (uploading) return;
+                                void Haptics.selectionAsync().catch(() => {});
+                                setTaggedUserIds((prev) =>
+                                  prev.includes(member.user_id)
+                                    ? prev.filter(
+                                        (id) => id !== member.user_id
+                                      )
+                                    : [...prev, member.user_id]
+                                );
+                              }}
+                              disabled={uploading}
+                              accessibilityRole="button"
+                              accessibilityLabel={`${isTagged ? 'Batalkan tag' : 'Tag'} ${memberName}`}
+                              style={({ pressed }) => [
+                                styles.tagMemberChip,
+                                isTagged && styles.tagMemberChipActive,
+                                pressed &&
+                                  !uploading &&
+                                  styles.categoryPillPressed,
+                              ]}
+                            >
+                              <RetroAvatar
+                                avatarId={member.profile?.avatar_url}
+                                username={memberName}
+                                fallbackColor={avatarColor}
+                                size={20}
+                                rounded={6}
+                              />
+                              <Text
+                                style={[
+                                  styles.tagMemberName,
+                                  isTagged && styles.tagMemberNameActive,
+                                ]}
+                                numberOfLines={1}
+                              >
+                                {memberName}
+                              </Text>
+                              {isTagged ? (
+                                <Text style={styles.tagMemberCheck}>✓</Text>
+                              ) : null}
+                            </Pressable>
+                          );
+                        })}
+                    </View>
+                  ) : (
+                    <Text style={styles.tagEmptyHint}>
+                      Undang teman ke party ini supaya bisa menandai mereka di
+                      fotomu.
+                    </Text>
+                  )}
+
+                  {taggedUserIds.length > 0 ? (
+                    <Text style={styles.tagAutoShelfNote}>
+                      📸 Foto ini otomatis masuk ke Galeri teman yang ditandai.
+                    </Text>
+                  ) : null}
+                </View>
+
+                <Pressable
+                  onPress={() => {
+                    if (uploading) return;
+                    void Haptics.selectionAsync().catch(() => {});
+                    setSaveToGalleryShelf((prev) => !prev);
+                  }}
+                  disabled={uploading}
+                  accessibilityRole="checkbox"
+                  accessibilityState={{ checked: saveToGalleryShelf }}
+                  accessibilityLabel="Simpan ke Galeri"
+                  style={({ pressed }) => [
+                    styles.galleryShelfToggleRow,
+                    saveToGalleryShelf && styles.galleryShelfToggleRowActive,
+                    pressed && !uploading && styles.categoryPillPressed,
+                  ]}
+                >
+                  <Ionicons
+                    name={saveToGalleryShelf ? 'checkbox' : 'square-outline'}
+                    size={20}
+                    color={COLORS.ink}
+                  />
+                  <View style={styles.galleryShelfToggleMeta}>
+                    <Text style={styles.galleryShelfToggleTitle}>
+                      SIMPAN KE GALERI
+                    </Text>
+                    <Text style={styles.galleryShelfToggleSub}>
+                      Pajang dan simpan otomatis ke galeri pribadimu
+                    </Text>
+                  </View>
+                </Pressable>
 
                 {quotaBanner}
 
@@ -1220,6 +1585,23 @@ export default function CaptureScreen() {
           </ScrollView>
         </KeyboardAvoidingView>
         {cleanupModal}
+        <RetroTimeScrollerModal
+          visible={timeScrollerVisible}
+          initialUnlockAt={customCapsuleUnlockAt}
+          onCancel={() => setTimeScrollerVisible(false)}
+          onApply={(nextUnlockAtIso) => {
+            setCustomCapsuleUnlockAt(nextUnlockAtIso);
+            setSelectedTimeCapsule('custom');
+            setTimeScrollerVisible(false);
+          }}
+        />
+        <PolaroidEjectTransition
+          visible={showEjectTransition}
+          photoUri={capturedPhoto.uri}
+          filter={selectedFilter}
+          muted={isMuted}
+          onComplete={handleFinishEjectTransition}
+        />
       </SafeAreaView>
     );
   }
@@ -1740,7 +2122,31 @@ const styles = StyleSheet.create({
   shutterButton: {
     flex: 1,
   },
-  filterPresetRow: {
+  filterSection: {
+    gap: 8,
+  },
+  filterSectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 2,
+  },
+  filterSectionLabel: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 10,
+    letterSpacing: 0.7,
+    color: COLORS.inkMuted,
+    includeFontPadding: false,
+  },
+  filterActiveLabel: {
+    fontFamily: FONTS.monoBold,
+    fontSize: 11,
+    color: COLORS.ink,
+  },
+  filterGrid: {
+    gap: 8,
+  },
+  filterRow: {
     flexDirection: 'row',
     gap: 8,
   },
@@ -1760,24 +2166,35 @@ const styles = StyleSheet.create({
     borderRadius: 10,
   },
   filterPresetFace: {
+    flexDirection: 'row',
+    gap: 6,
     backgroundColor: COLORS.surface,
     borderWidth: 2,
     borderColor: COLORS.ink,
     borderRadius: 10,
-    paddingVertical: 8,
-    paddingHorizontal: 4,
+    paddingVertical: 10,
+    paddingHorizontal: 10,
     alignItems: 'center',
     justifyContent: 'center',
   },
+  filterSwatchDot: {
+    width: 11,
+    height: 11,
+    borderRadius: 6,
+    borderWidth: 1.5,
+    borderColor: COLORS.ink,
+    flexShrink: 0,
+  },
   filterPresetFaceActive: {
-    backgroundColor: '#E9B84A',
+    backgroundColor: '#E8B84B',
   },
   filterPresetFacePressed: {
     transform: [{ translateX: 2 }, { translateY: 2 }],
   },
   filterPresetText: {
-    fontFamily: FONTS.pixelBold,
-    fontSize: 10,
+    flexShrink: 1,
+    fontFamily: FONTS.monoBold,
+    fontSize: 11,
     color: COLORS.inkMuted,
     includeFontPadding: false,
   },
@@ -1790,7 +2207,7 @@ const styles = StyleSheet.create({
   previewScrollContent: {
     paddingHorizontal: 18,
     paddingTop: 10,
-    paddingBottom: 28,
+    paddingBottom: 44,
     gap: 16,
   },
   previewHeader: {
@@ -1893,6 +2310,179 @@ const styles = StyleSheet.create({
   categoryPillTextActive: {
     color: COLORS.ink,
   },
+  capsuleSection: {
+    gap: 8,
+  },
+  capsuleLabelRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  capsuleActiveTag: {
+    backgroundColor: '#2C2520',
+    borderRadius: 6,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  },
+  capsuleActiveTagText: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 8,
+    color: '#E8B84B',
+    includeFontPadding: false,
+  },
+  capsuleRows: {
+    gap: 8,
+  },
+  capsuleRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  capsulePill: {
+    flex: 1,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: COLORS.background,
+    borderWidth: 2,
+    borderColor: COLORS.ink,
+    borderRadius: 10,
+    paddingHorizontal: 8,
+    paddingVertical: 10,
+  },
+  capsulePillActive: {
+    backgroundColor: '#E8B84B',
+  },
+  capsulePillTextGroup: {
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  capsulePillText: {
+    fontFamily: FONTS.monoBold,
+    fontSize: 11.5,
+    color: COLORS.inkMuted,
+    textAlign: 'center',
+  },
+  capsulePillTextActive: {
+    color: COLORS.ink,
+  },
+  capsuleCustomSubText: {
+    fontFamily: FONTS.monoBold,
+    fontSize: 9.5,
+    color: COLORS.primary,
+    textAlign: 'center',
+  },
+  capsuleCustomSubTextActive: {
+    color: '#2C2520',
+  },
+  capsuleHintBox: {
+    backgroundColor: '#2C2520',
+    borderWidth: 1.5,
+    borderColor: COLORS.ink,
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+  },
+  capsuleHintText: {
+    fontFamily: FONTS.mono,
+    fontSize: 11,
+    lineHeight: 16,
+    color: '#FAF6EE',
+  },
+  tagCountBadge: {
+    backgroundColor: '#E8B84B',
+    borderWidth: 1.5,
+    borderColor: COLORS.ink,
+    borderRadius: 6,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  },
+  tagCountBadgeText: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 8,
+    color: COLORS.ink,
+    includeFontPadding: false,
+  },
+  tagMembersWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'flex-start',
+    gap: 8,
+  },
+  tagMemberChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: COLORS.background,
+    borderWidth: 2,
+    borderColor: COLORS.ink,
+    borderRadius: 999,
+    paddingLeft: 5,
+    paddingRight: 10,
+    paddingVertical: 5,
+    maxWidth: '100%',
+  },
+  tagMemberChipActive: {
+    backgroundColor: '#E8B84B',
+  },
+  tagMemberName: {
+    flexShrink: 1,
+    fontFamily: FONTS.monoBold,
+    fontSize: 11.5,
+    color: COLORS.inkMuted,
+  },
+  tagMemberNameActive: {
+    color: COLORS.ink,
+  },
+  tagMemberCheck: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 10,
+    color: COLORS.ink,
+    includeFontPadding: false,
+  },
+  tagEmptyHint: {
+    fontFamily: FONTS.mono,
+    fontSize: 11,
+    lineHeight: 16,
+    color: COLORS.inkMuted,
+  },
+  tagAutoShelfNote: {
+    fontFamily: FONTS.monoBold,
+    fontSize: 10.5,
+    lineHeight: 15,
+    color: COLORS.secondary,
+  },
+  galleryShelfToggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: COLORS.background,
+    borderWidth: 2,
+    borderColor: COLORS.ink,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  galleryShelfToggleRowActive: {
+    backgroundColor: '#FAF0C8',
+  },
+  galleryShelfToggleMeta: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  galleryShelfToggleTitle: {
+    fontFamily: FONTS.pixelBold,
+    fontSize: 10.5,
+    color: COLORS.ink,
+    includeFontPadding: false,
+  },
+  galleryShelfToggleSub: {
+    fontFamily: FONTS.mono,
+    fontSize: 10.5,
+    color: COLORS.inkMuted,
+  },
   errorBox: {
     backgroundColor: '#FBE8EA',
     borderWidth: 2,
@@ -1910,7 +2500,7 @@ const styles = StyleSheet.create({
   previewActions: {
     flexDirection: 'row',
     gap: 12,
-    marginTop: 2,
+    marginTop: 8,
   },
   retakeButton: {
     flex: 1,

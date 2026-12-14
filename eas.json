@@ -4,6 +4,17 @@
     "appVersionSource": "local"
   },
   "build": {
+    "development": {
+      "developmentClient": true,
+      "distribution": "internal",
+      "android": {
+        "buildType": "apk"
+      },
+      "env": {
+        "EXPO_PUBLIC_SUPABASE_URL": "https://isikdrfblzyfdhovgvic.supabase.co",
+        "EXPO_PUBLIC_SUPABASE_ANON_KEY": "sb_publishable_8ZmuqfmXyYt8h8q15b_s6A_xi5gnu54"
+      }
+    },
     "preview": {
       "distribution": "internal",
       "android": {
@@ -15,7 +26,11 @@
       }
     },
     "production": {
-      "autoIncrement": true
+      "autoIncrement": true,
+      "env": {
+        "EXPO_PUBLIC_SUPABASE_URL": "https://isikdrfblzyfdhovgvic.supabase.co",
+        "EXPO_PUBLIC_SUPABASE_ANON_KEY": "sb_publishable_8ZmuqfmXyYt8h8q15b_s6A_xi5gnu54"
+      }
     }
   }
 }

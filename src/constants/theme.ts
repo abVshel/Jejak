@@ -9,6 +9,7 @@ export const COLORS = {
   inkMuted: '#6E6A6F',
   primary: '#E06D53',
   secondary: '#6B9080',
+  success: '#5B8A72',
   gold: '#E9C46A',
   danger: '#D64550',
 } as const;
