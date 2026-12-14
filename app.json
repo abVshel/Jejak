@@ -2,7 +2,7 @@
   "expo": {
     "name": "Jejak",
     "slug": "jejak-app",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "orientation": "portrait",
     "runtimeVersion": {
       "policy": "appVersion"
@@ -19,6 +19,7 @@
     },
     "android": {
       "package": "com.jejak.retroapp",
+      "versionCode": 2,
       "googleServicesFile": "./google-services.json",
       "backgroundColor": "#FAF6EE",
       "adaptiveIcon": {
