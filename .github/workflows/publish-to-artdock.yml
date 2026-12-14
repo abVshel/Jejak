@@ -1,0 +1,183 @@
+name: Build & Publish Jejak APK to ArtDock
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      changelog:
+        description: 'Catatan rilis opsional untuk GitHub Release & ArtDock Registry'
+        required: false
+        default: ''
+        type: string
+
+jobs:
+  build-and-publish:
+    name: Build Android APK & Update ArtDock Registry
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Jejak repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: release_meta
+        env:
+          INPUT_CHANGELOG: ${{ github.event.inputs.changelog }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const { execSync } = require("child_process");
+
+            const appJson = JSON.parse(fs.readFileSync("app.json", "utf8"));
+            const ref = process.env.GITHUB_REF || "";
+            const refName = process.env.GITHUB_REF_NAME || "";
+            const fallbackTag = `v${appJson?.expo?.version || "1.0.0"}`;
+            const tag = ref.startsWith("refs/tags/") ? refName : fallbackTag;
+            const version = tag.replace(/^v/, "");
+
+            let changelog = (process.env.INPUT_CHANGELOG || "").trim();
+            if (!changelog) {
+              try {
+                changelog = execSync("git log -1 --pretty=%B", { encoding: "utf8" }).trim();
+              } catch {
+                changelog = "";
+              }
+            }
+            if (!changelog) {
+              changelog = `Rilis Jejak ${tag}`;
+            }
+
+            const out = process.env.GITHUB_OUTPUT;
+            const delim = "EOF_JEJAK_RELEASE_META";
+            fs.appendFileSync(out, `tag=${tag}\n`);
+            fs.appendFileSync(out, `version=${version}\n`);
+            fs.appendFileSync(out, `changelog<<${delim}\n${changelog}\n${delim}\n`);
+          '
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Setup Java 17 for local Android build
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Expo and EAS
+        uses: expo/expo-github-action@v8
+        with:
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: Build Android APK locally via EAS
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          npm_config_yes: 'true'
+        run: npx eas-cli build --platform android --profile preview --local --non-interactive --output ./jejak.apk
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          name: Jejak ${{ steps.release_meta.outputs.tag }}
+          body: ${{ steps.release_meta.outputs.changelog }}
+          files: ./jejak.apk
+          draft: false
+          prerelease: false
+
+      - name: Checkout abVshel/artdock-registry
+        uses: actions/checkout@v4
+        with:
+          repository: abVshel/artdock-registry
+          ref: main
+          path: _artdock-registry
+          token: ${{ secrets.REGISTRY_REPO_TOKEN }}
+          persist-credentials: true
+
+      - name: Update artdock-registry.json
+        env:
+          RELEASE_TAG: ${{ steps.release_meta.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.release_meta.outputs.version }}
+          RELEASE_CHANGELOG: ${{ steps.release_meta.outputs.changelog }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+
+            const appJsonPath = path.resolve("app.json");
+            const registryPath = path.resolve("_artdock-registry", "artdock-registry.json");
+
+            const appJson = JSON.parse(fs.readFileSync(appJsonPath, "utf8"));
+            const registryRaw = JSON.parse(fs.readFileSync(registryPath, "utf8"));
+
+            const list = Array.isArray(registryRaw)
+              ? registryRaw
+              : Array.isArray(registryRaw?.apps)
+                ? registryRaw.apps
+                : null;
+
+            if (!list) {
+              throw new Error("Format artdock-registry.json tidak dikenali (harus array atau { apps: [...] }).");
+            }
+
+            const targetIndex = list.findIndex((item) => item && item.id === "com.jejak.retroapp");
+            if (targetIndex === -1) {
+              throw new Error("Entri dengan id \"com.jejak.retroapp\" tidak ditemukan di artdock-registry.json.");
+            }
+
+            const current = list[targetIndex];
+            const androidVersionCode = appJson?.expo?.android?.versionCode;
+            const nextBuildNumber =
+              typeof androidVersionCode === "number" &&
+              Number.isInteger(androidVersionCode) &&
+              androidVersionCode > 0
+                ? androidVersionCode
+                : (Number(current.buildNumber) || 0) + 1;
+
+            const repoUrl = `https://github.com/${process.env.GITHUB_REPOSITORY}`;
+            const apkUrl = `${repoUrl}/releases/download/${process.env.RELEASE_TAG}/jejak.apk`;
+
+            list[targetIndex] = {
+              ...current,
+              version: process.env.RELEASE_VERSION,
+              buildNumber: nextBuildNumber,
+              apkUrl,
+              repoUrl,
+              changelog: process.env.RELEASE_CHANGELOG,
+              updatedAt: new Date().toISOString(),
+            };
+
+            fs.writeFileSync(registryPath, `${JSON.stringify(registryRaw, null, 2)}\n`, "utf8");
+            console.log("Updated entry:", JSON.stringify(list[targetIndex], null, 2));
+          '
+
+      - name: Commit and push updated ArtDock Registry
+        working-directory: _artdock-registry
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add artdock-registry.json
+          if git diff --cached --quiet; then
+            echo "No changes to artdock-registry.json"
+            exit 0
+          fi
+          git commit -m "chore(registry): update com.jejak.retroapp to v${{ steps.release_meta.outputs.version }}"
+          git push origin main
