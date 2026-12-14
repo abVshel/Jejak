@@ -11,6 +11,11 @@ on:
         required: false
         default: ''
         type: string
+      whats_new:
+        description: 'Ringkasan singkat fitur baru (pisahkan poin dengan ;)'
+        required: false
+        default: ''
+        type: string
 
 jobs:
   build-and-publish:
@@ -22,17 +27,20 @@ jobs:
     steps:
       - name: Checkout Jejak repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Resolve release metadata
         id: release_meta
         env:
           INPUT_CHANGELOG: ${{ github.event.inputs.changelog }}
+          INPUT_WHATS_NEW: ${{ github.event.inputs.whats_new }}
           GITHUB_REF: ${{ github.ref }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           node -e '
             const fs = require("fs");
-            const { execSync } = require("child_process");
+            const { execFileSync } = require("child_process");
 
             const appJson = JSON.parse(fs.readFileSync("app.json", "utf8"));
             const androidVersionCode = appJson?.expo?.android?.versionCode;
@@ -53,10 +61,16 @@ jobs:
               console.log(`::warning::Tag rilis (${version}) berbeda dari expo.version di app.json (${appVersion}). Pastikan versi app.json dan tag tetap selaras.`);
             }
 
+            const capitalizeFirst = (text) => {
+              const cleaned = String(text || "").replace(/\s+/g, " ").trim();
+              if (!cleaned) return "";
+              return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+            };
+
             let changelog = (process.env.INPUT_CHANGELOG || "").trim();
             if (!changelog) {
               try {
-                changelog = execSync("git log -1 --pretty=%B", { encoding: "utf8" }).trim();
+                changelog = execFileSync("git", ["log", "-1", "--pretty=%B"], { encoding: "utf8" }).trim();
               } catch {
                 changelog = "";
               }
@@ -65,11 +79,83 @@ jobs:
               changelog = `Rilis Jejak ${tag}`;
             }
 
+            let whatsNew = [];
+            const manualWhatsNew = (process.env.INPUT_WHATS_NEW || "").trim();
+            if (manualWhatsNew) {
+              for (const rawPoint of manualWhatsNew.split(";")) {
+                const point = capitalizeFirst(rawPoint.replace(/^[-*•]+\s*/, ""));
+                if (point && !whatsNew.includes(point)) {
+                  whatsNew.push(point);
+                }
+                if (whatsNew.length >= 4) break;
+              }
+            }
+
+            if (whatsNew.length === 0) {
+              let prevTag = "";
+              try {
+                const mergedTags = execFileSync(
+                  "git",
+                  ["tag", "--merged", "HEAD", "--sort=-v:refname"],
+                  { encoding: "utf8" }
+                )
+                  .split(/\r?\n/)
+                  .map((item) => item.trim())
+                  .filter((item) => /^v/i.test(item) && item !== tag);
+                if (mergedTags.length > 0) {
+                  prevTag = mergedTags[0];
+                }
+              } catch {
+                prevTag = "";
+              }
+
+              let subjects = [];
+              try {
+                const logArgs = prevTag
+                  ? ["log", `${prevTag}..HEAD`, "--pretty=format:%s"]
+                  : ["log", "-n", "30", "--pretty=format:%s"];
+                subjects = execFileSync("git", logArgs, { encoding: "utf8" })
+                  .split(/\r?\n/)
+                  .map((line) => line.trim())
+                  .filter(Boolean);
+              } catch {
+                subjects = [];
+              }
+
+              for (const subject of subjects) {
+                const match = subject.match(/^(?:feat|fix)(?:\([^)]*\))?!?:\s*(.+)$/i);
+                if (!match) continue;
+                const point = capitalizeFirst(match[1]);
+                if (point && !whatsNew.includes(point)) {
+                  whatsNew.push(point);
+                }
+                if (whatsNew.length >= 4) break;
+              }
+            }
+
+            if (whatsNew.length === 0) {
+              for (const rawLine of changelog.split(/\r?\n/)) {
+                const withoutBullet = rawLine.replace(/^\s*(?:[-*•]+|\d+[.)])\s*/, "").trim();
+                const convMatch = withoutBullet.match(/^(?:feat|fix|chore|refactor|docs|style|perf|build|ci)(?:\([^)]*\))?!?:\s*(.+)$/i);
+                const point = capitalizeFirst(convMatch ? convMatch[1] : withoutBullet);
+                if (point && !whatsNew.includes(point)) {
+                  whatsNew.push(point);
+                }
+                if (whatsNew.length >= 4) break;
+              }
+            }
+
+            if (whatsNew.length === 0) {
+              whatsNew = [`Pembaruan aplikasi Jejak ${tag}`];
+            }
+
             const out = process.env.GITHUB_OUTPUT;
             const delim = "EOF_JEJAK_RELEASE_META";
             fs.appendFileSync(out, `tag=${tag}\n`);
             fs.appendFileSync(out, `version=${version}\n`);
+            fs.appendFileSync(out, `whats_new_json=${JSON.stringify(whatsNew)}\n`);
             fs.appendFileSync(out, `changelog<<${delim}\n${changelog}\n${delim}\n`);
+            console.log("Resolved whatsNew:", JSON.stringify(whatsNew));
           '
 
       - name: Setup Node.js 22
@@ -182,6 +268,7 @@ jobs:
           RELEASE_TAG: ${{ steps.release_meta.outputs.tag }}
           RELEASE_VERSION: ${{ steps.release_meta.outputs.version }}
           RELEASE_CHANGELOG: ${{ steps.release_meta.outputs.changelog }}
+          RELEASE_WHATS_NEW_JSON: ${{ steps.release_meta.outputs.whats_new_json }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           node -e '
@@ -220,6 +307,28 @@ jobs:
             }
             const nextBuildNumber = androidVersionCode;
 
+            let whatsNew = [];
+            try {
+              const parsedWhatsNew = JSON.parse(process.env.RELEASE_WHATS_NEW_JSON || "[]");
+              if (Array.isArray(parsedWhatsNew)) {
+                whatsNew = parsedWhatsNew
+                  .map((item) => String(item || "").trim())
+                  .filter(Boolean)
+                  .slice(0, 4);
+              }
+            } catch {
+              whatsNew = [];
+            }
+
+            if (whatsNew.length === 0 && process.env.RELEASE_CHANGELOG) {
+              whatsNew = process.env.RELEASE_CHANGELOG
+                .split(/\r?\n/)
+                .map((line) => line.replace(/^\s*(?:[-*•]+|\d+[.)])\s*/, "").trim())
+                .filter(Boolean)
+                .slice(0, 4)
+                .map((line) => line.charAt(0).toUpperCase() + line.slice(1));
+            }
+
             const repoUrl = `https://github.com/${process.env.GITHUB_REPOSITORY}`;
             const apkUrl = `${repoUrl}/releases/download/${process.env.RELEASE_TAG}/jejak.apk`;
 
@@ -230,6 +339,7 @@ jobs:
               apkUrl,
               repoUrl,
               changelog: process.env.RELEASE_CHANGELOG,
+              whatsNew,
               updatedAt: new Date().toISOString(),
             };
 
